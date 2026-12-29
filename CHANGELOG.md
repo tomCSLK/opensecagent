@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-29
+
+First release. Earlier versions (0.1.1, 0.1.2) came only with the packages of opensecmon; "Fixed" and "Security" compare
+with 0.1.2.
+
 ### Added
 
 - Security policy (`SECURITY.md`) and contribution guide (`CONTRIBUTING.md`).
@@ -28,7 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for a day of reports and is left out after that; homes on network file systems are left out at once. `status` and the
   log say what is missing. Only without the package list of dpkg or the version of the system the report waits.
 - The same program in two versions on one computer (two users, 32 and 64 bit) is reported once per version; opensecmon
-  keeps both after version 0.3.9.
+  keeps both from 0.3.10.
 - At most 1,000 entries of one user are reported, and the programs of the machine come first in a full report.
 - `status` also shows an error from before sending (the inventory could not be read) as the last error.
 - Debian package files: hardened systemd service, polkit action, start menu entry and icon (`dev/deb.sh`).
@@ -76,3 +81,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The password prompt with the text of the enrollment appears only for `opensecagent enroll`.
 - Texts from opensecmon are shown without control characters.
 - `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659; the agent was not affected).
+
+[Unreleased]: https://github.com/tomCSLK/opensecagent/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/tomCSLK/opensecagent/releases/tag/v0.1.3
