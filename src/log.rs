@@ -24,7 +24,8 @@ pub fn to_file(path: PathBuf) {
 pub fn line(args: Arguments<'_>) {
     match FILE.get() {
         Some(path) => append(path, MAX, crate::agent::now(), args),
-        None => println!("{args}"),
+        // a closed output is no reason to stop (`println!` would panic)
+        None => drop(writeln!(std::io::stdout(), "{args}")),
     }
 }
 
@@ -33,7 +34,7 @@ pub fn line(args: Arguments<'_>) {
 pub fn note(args: Arguments<'_>) {
     match FILE.get() {
         Some(path) => append(path, MAX, crate::agent::now(), args),
-        None => eprintln!("{args}"),
+        None => drop(writeln!(std::io::stderr(), "{args}")),
     }
 }
 

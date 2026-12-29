@@ -696,3 +696,19 @@ async fn an_error_before_sending_shows_until_the_next_report() {
     agent.report(&inventory(), false).await.unwrap();
     assert_eq!(agent.store().state().last_error, None);
 }
+
+#[tokio::test]
+async fn without_a_trust_store_the_pinned_certificate_is_enough() {
+    let fake = Fake::self_signed().await;
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Agent::with_connect(
+        Store::new(dir.path().join("agent")),
+        Box::new(crate::http::tests::without_trust_store),
+    );
+    let without = fake.code(&format!("127.0.0.1:{}", fake.port), None);
+    let e = the_error(agent.enroll(&without, "laptop").await);
+    assert!(e.to_string().contains("trust store"), "{e}");
+    assert!(fake.seen().is_empty());
+    agent.enroll(&fake.pinned_code(), "laptop").await.unwrap();
+    agent.report(&inventory(), false).await.unwrap();
+}

@@ -51,6 +51,7 @@ pub struct EnrollRequest<'a> {
 
 #[derive(Debug, Deserialize)]
 pub struct EnrollResponse {
+    #[serde(deserialize_with = "cleaned")]
     pub device: String,
     pub token: String,
     pub report_interval_s: u64,
@@ -66,6 +67,7 @@ pub struct Unchanged<'a> {
 #[derive(Debug, Deserialize)]
 pub struct ReportResponse {
     /// `stored` or `unchanged`.
+    #[serde(deserialize_with = "cleaned")]
     pub status: String,
     pub next_report_s: u64,
     #[serde(default)]
@@ -78,6 +80,7 @@ pub struct ReportResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Warning {
+    #[serde(deserialize_with = "cleaned")]
     pub code: String,
     #[serde(default)]
     pub count: u64,
@@ -85,7 +88,9 @@ pub struct Warning {
 
 #[derive(Debug, Deserialize)]
 pub struct StatusResponse {
+    #[serde(deserialize_with = "cleaned")]
     pub device: String,
+    #[serde(default, deserialize_with = "cleaned_option")]
     pub last_report: Option<String>,
     pub next_report_s: u64,
     #[allow(dead_code, reason = "installing updates comes with phase 4")]
@@ -180,6 +185,15 @@ pub fn json<T: Serialize>(value: &T) -> Body {
 /// Text from opensecmon for the log and the terminal: no control characters, limited length.
 fn clean(text: &str, max: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+/// A short text of an answer, shown as it is: [`clean`].
+fn cleaned<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    String::deserialize(d).map(|s| clean(&s, 200))
+}
+
+fn cleaned_option<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d).map(|s| s.map(|s| clean(&s, 200)))
 }
 
 #[cfg(test)]

@@ -126,11 +126,15 @@ pub struct Client {
 }
 
 impl Client {
-    /// A client that trusts the certificate with `pin` or one valid for the address by the system's trust store.
+    /// A client that trusts the certificate with `pin` or one valid for the address by the system's trust store. A
+    /// system without one (a minimal Linux without `ca-certificates`) leaves the certificate with `pin`.
     pub fn new(address: &str, pin: Option<[u8; 32]>) -> Result<Self, HttpError> {
-        let system = rustls_platform_verifier::Verifier::new(provider())
-            .map_err(|e| HttpError::Tls(e.to_string()))?;
-        Self::with_system_verifier(address, pin, Arc::new(system))
+        let system: Arc<dyn ServerCertVerifier> =
+            match rustls_platform_verifier::Verifier::new(provider()) {
+                Ok(system) => Arc::new(system),
+                Err(e) => Arc::new(NoTrustStore(e.to_string())),
+            };
+        Self::with_system_verifier(address, pin, system)
     }
 
     /// As [`Client::new`] with another verifier in place of the system's (tests use their own CA).
@@ -374,9 +378,60 @@ impl ServerCertVerifier for PinOrSystem {
     }
 }
 
+/// Stands in for a trust store the system does not have: no certificate is valid.
+#[derive(Debug)]
+struct NoTrustStore(String);
+
+impl ServerCertVerifier for NoTrustStore {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Err(rustls::Error::General(format!(
+            "the trust store of this system cannot be used: {}",
+            self.0
+        )))
+    }
+
+    // Never asked: `PinOrSystem` checks the signatures itself.
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(self.0.clone()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(self.0.clone()))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A client on a system without a trust store.
+    pub(crate) fn without_trust_store(
+        address: &str,
+        pin: Option<[u8; 32]>,
+    ) -> Result<Client, HttpError> {
+        Client::with_system_verifier(address, pin, Arc::new(NoTrustStore("no store".into())))
+    }
 
     #[test]
     fn addresses_are_read_as_the_browser_uses_them() {
