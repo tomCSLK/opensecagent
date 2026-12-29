@@ -28,7 +28,7 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 # own company CA works as in the browser. Brings no aws-lc either.
 rustls-platform-verifier = "0.7.1"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 sha2 = "0.11.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "time", "net", "io-util", "macros", "signal", "sync"] }
