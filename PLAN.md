@@ -369,8 +369,13 @@ Release): in Containern mit systemd (Debian 13 und Ubuntu 24.04) gegen eine Wegw
 lässt die Anmeldung liegen, `purge` löscht sie, Neuinstallation startet den Dienst. Offen: Signatur durch den Nutzer und der
 Installer (baut und signiert der Nutzer am Windows-Rechner, Schritt für Schritt in `docs/windows.md` Abschnitt 0).
 
-**Offen für einen gemeinsamen Windows-Termin** (mit dem Installer 0.1.3, Anleitung `docs/windows.md` Abschnitt 0): Update über 0.1.2, Dienst stoppen und starten,
-Meldung mit einem nicht angemeldeten Benutzer (3b), Abmelden während des Betriebs, Vergleich der Store-Apps.
+**Windows-Installer 0.1.3** (2026-12-29, auf Auftrag, aus `f2de050`, `dev/build-installer.ps1`, SHA-256 `cf9fc299…`, kein Release):
+gebaut und mit Authenticode signiert, Programme und Setup mit `signtool verify` geprüft, 78 Tests unter Windows bestanden. Smart App
+Control blockierte dabei mehrfach Build-Skripte, Makro-DLLs und das Testprogramm; Löschen der genannten Ordner und neues Bauen half.
+Vom Nutzer als Update über 0.1.2 installiert (2026-12-29), Log und Status ausgewertet: Anmeldung erhalten, Verbindung in Ordnung,
+keine Hinweise oder unvollständigen Listen, Store-Apps gleich wie `Get-AppxPackage -AllUsers`. 3b: Meldung bei abgemeldetem Benutzer
+angekommen, die nächste nach der Anmeldung hatte denselben Hash, die Programme des Benutzers blieben also vollständig.
+Offen: Dienst 0.1.3 von Hand stoppen und starten (Schritt 4), dann die eigene Signatur durch den Nutzer (Schritt 6).
 
 ## Phase 3: Windows (Plan, Umsetzung nach „go“)
 
