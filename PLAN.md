@@ -338,6 +338,34 @@ Herausgeber-Schlüssel vom Nutzer angelegt (2026-11-08, Ed25519 mit Passphrase, 
 Nutzer signiert (`dist/0.1.1/`, gitignored) und mit `dev/agent-packages.sh` in opensecmon 0.3.4 übernommen; dort im
 Container geprüft: Download von der Seite des Rechners, Anmeldung als derselbe Rechner, Takt 15 min, altes Token 401.
 
+## Gesamtprüfung und Korrekturen (2026-12-29)
+
+Auf Auftrag des Nutzers das ganze Programm geprüft (Fehler, Fehlentscheidungen, Sicherheit), alle Punkte nach „go“
+umgesetzt, Version **0.1.3** (noch kein Paket, nicht signiert). Vollständige Liste im CHANGELOG; hier die Entscheidungen:
+
+- **Nicht lesbare Listen halten die Meldung nicht mehr zurück** (ersetzt die Entscheidung aus Phase 2): Der Agent
+  meldet den Rest und nennt den Typ in `incomplete` (opensecmon ab 0.3.9; ältere entfernen die Einträge, bis die Liste
+  wieder lesbar ist). Drei Stufen (`Keep` in `src/inventory/mod.rs`): Listen des Rechners (snapd, System-Flatpaks, `HKLM`,
+  Store-Apps) bleiben, solange der Fehler besteht; was ein einzelner Benutzer kaputt machen kann, bleibt 96 Meldungen lang
+  (ein Tag im 15-Minuten-Takt, gezählt nach angekommenen Meldungen) und wird dann ausgelassen, sonst blieben entfernte
+  Programme für immer stehen; Homes auf Netzlaufwerken und Überzähliges fallen sofort weg. Nur ohne `dpkg`-Liste oder
+  Systemversion wartet die Meldung wie bisher.
+- **Ein Programm in zwei Versionen** wird je Version gemeldet; opensecmon hält beide ab der nächsten Version (Migration
+  `0022` dort). Bei Store-Apps zählt je Familie die höchste Version, weil ältere und vorbereitete Pakete daneben liegen.
+- **Grenzen:** 1000 Einträge je Benutzer, 20 000 Einträge und 5 MB je Meldung (Programme des Rechners zuerst), 8 MB Text
+  je Hive, 60 s je Hilfsprogramm, 5 min für das ganze Inventar.
+- **Zustand gehört zum Token** (`token_id` in `state.json`, Anfang des SHA-256): Eine späte Antwort zum alten Token kann
+  eine neue Anmeldung nicht mehr sperren.
+- **Benutzer:** unter Linux alle ab UID 1000 außer `nobody`, auch in `/home/<Domäne>/`; unter Windows auch Entra ID
+  (`S-1-12-1-…`).
+
+Geprüft: 80 Tests, dazu Proben mit nachgebautem Server und im Container (Debian 13 ohne Netz), jeweils mit altem Verhalten
+verglichen; Ende-zu-Ende gegen eine Wegwerf-Instanz von opensecmon. Windows: Code unter Linux gegen das Windows-Ziel mit
+clippy geprüft und die Tests ohne Systemaufrufe unter Linux ausgeführt; unter Windows selbst erst mit der CI nach dem Push.
+
+**Offen für einen gemeinsamen Windows-Termin** (mit dem Installer 0.1.3): Update über 0.1.2, Dienst stoppen und starten,
+Meldung mit einem nicht angemeldeten Benutzer (3b), Abmelden während des Betriebs, Vergleich der Store-Apps.
+
 ## Phase 3: Windows (Plan, Umsetzung nach „go“)
 
 Vorbereitet am 2026-11-08 für die Weiterarbeit auf dem Windows-Rechner; Einrichten, Test-Instanz und Signatur-Ablauf
@@ -482,7 +510,7 @@ Vorschlag in Schritten, je mit Tests, Commit und Bericht:
     Installer, Anmeldedialog, stille Installation, Log, Deinstallation, Dienst als LocalSystem, Lesen der Hives),
     Wechsel vom Skript mit „Make a new code“; CHANGELOG mit 3b. Danach (2026-11-20, „go“) `docs/windows.md` (heutiger Stand) und `SECURITY.md`
     (Umfang mit Windows, Dienst als LocalSystem, Hive-Leser mit `NTUSER.DAT` als nicht vertrauenswürdiger Eingabe).
-    Offen: Version (Windows trägt noch 0.1.2; der Installer 0.1.2 enthält 3b noch nicht).
+    Version 0.1.3 für Linux und Windows (2026-12-29, siehe „Gesamtprüfung und Korrekturen“); Installer dazu offen.
 
 Offen (vor oder bei den Schritten zu klären):
 1. Store-Apps: über die Windows-API (`PackageManager`, Crate `windows`) oder über `Get-AppxPackage` als Hilfsprozess?

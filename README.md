@@ -56,7 +56,9 @@ On both systems the computer stays in opensecmon until it is deleted there.
   fingerprint and one-time code in one string). It then reports with its own token, over HTTPS, and accepts the
   certificate with that fingerprint, or one that is valid for the address in the usual way (opensecmon behind a
   proxy).
-- Each report carries the full list of installed software. An unchanged list is sent as its hash only.
+- Each report carries the full list of installed software. An unchanged list is sent as its hash only. If a part of it
+  cannot be read, the report says so and opensecmon keeps what it knows (opensecmon 0.3.9 or later);
+  `opensecagent status` shows the reason.
 - Updates (planned) are installed only when the user asks for them in opensecmon. The packages come with opensecmon
   and are signed by the publisher; the agent checks the signature before installing.
 - The interface is defined by opensecmon in `docs/agent-api.md`.

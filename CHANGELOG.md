@@ -23,8 +23,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   code from the clipboard and enrolls through pkexec; OK with an empty field looks in the clipboard again, for a
   code copied after the dialog opened.
 - The enrollment removes the agent script opensecmon offered before.
-- A report waits if the Flatpaks of a user cannot be read, instead of leaving them out (which would remove them
-  in opensecmon); homes on network file systems are named in the journal and left out.
+- A list that cannot be read (snaps, Flatpaks, the programs of a user, store apps) does not hold back the report: it
+  names the type as incomplete, and opensecmon (from 0.3.9) keeps the entries it knows. What belongs to one user stays
+  for a day of reports and is left out after that; homes on network file systems are left out at once. `status` and the
+  log say what is missing. Only without the package list of dpkg or the version of the system the report waits.
+- The same program in two versions on one computer (two users, 32 and 64 bit) is reported once per version; opensecmon
+  keeps both after version 0.3.9.
+- At most 1,000 entries of one user are reported, and the programs of the machine come first in a full report.
 - `status` also shows an error from before sending (the inventory could not be read) as the last error.
 - Debian package files: hardened systemd service, polkit action, start menu entry and icon (`dev/deb.sh`).
 - Inventory of Windows: the version of Windows, the programs of the machine and of the users signed in (Uninstall
@@ -44,5 +49,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - On Windows, the enrollment removes the agent script opensecmon offered before (scheduled task and folder
   `opensecmon-agent`).
 - On Windows, the programs of users who are not signed in: their `NTUSER.DAT` is read as a file with a small reader
-  of the registry hive format, without loading it into the registry. A hive that cannot be read is left out and noted
-  in the log.
+  of the registry hive format, without loading it into the registry. The size of what is copied from a hive is
+  limited, whatever its lists claim.
+
+### Fixed
+
+- After the clock was set back the service did not report any more until it was started again at the right time.
+- A computer without a trust store (a minimal Linux without `ca-certificates`) could not enroll, not even with the
+  fingerprint in the code.
+- Enrolling tries whether the agent's folder can be written before it sends the code, which opensecmon takes only once.
+- A revoked computer read its whole inventory every minute; `status` said "working" for one opensecmon knows again, but
+  the service stayed silent. Now `status` also lifts the block.
+- The service stops at once, also while it reads the inventory or waits for opensecmon. Helper programs (`dpkg-query`,
+  `snap`) are stopped after 60 seconds, a reading that hangs is given up after 5 minutes.
+- The late answer to a report with the old token no longer marks a new enrollment as revoked.
+- Users with IDs above 60000 (directory services, systemd-homed), homes in the folder of a domain (`/home/<domain>/`),
+  and on Windows the users of Entra ID were left out.
+- An AppStream file of a user with an ampersand close to a character outside ASCII ended the agent.
+- Snaps installed several times (`firefox_work`) were left out.
+- Of a store app with several packages, always the highest version is reported.
+- Damaged files of the enrollment are named in the log instead of counting as "not enrolled".
+
+### Security
+
+- Files of users are checked before they are opened, not after (a link could point to a device).
+- The password prompt with the text of the enrollment appears only for `opensecagent enroll`.
+- Texts from opensecmon are shown without control characters.
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659; the agent was not affected).

@@ -1,6 +1,6 @@
 # Windows-Fassung von opensecagent: Weiterarbeit auf einem Windows-Rechner
 
-Stand: 2026-11-20. Diese Datei beschreibt, was nötig ist, um opensecagent auf einem Windows-Rechner weiterzuentwickeln
+Stand: 2026-12-29. Diese Datei beschreibt, was nötig ist, um opensecagent auf einem Windows-Rechner weiterzuentwickeln
 und dort die Windows-Fassung (Phase 3 in `PLAN.md`) zu bauen, zu testen und als Installer zu verpacken. Was im Code zu
 tun ist, steht in `PLAN.md` im Abschnitt „Phase 3: Windows (Plan)“; diese Datei ist die Anleitung für den Rechner.
 
@@ -9,8 +9,9 @@ Windows (CI-Job `windows-2025`, clippy und `cargo test` grün). Das Inventar lie
 Rechners und aller Benutzer, auch nicht angemeldeter (3a, 3b), PEP-514-Pythons und Store-Apps; das Programm läuft als
 Windows-Dienst (3c) und entfernt bei der Anmeldung das alte PowerShell-Skript (3d). Der signierte Installer (3e)
 richtet den Dienst ein, öffnet den Anmeldedialog und legt „Bei opensecmon anmelden“ ins Startmenü; er ist auf dem
-eigenen Windows-Rechner installiert und angemeldet (2026-11-10). Offen: die Probe von 3b auf dem eigenen Rechner (der
-Installer 0.1.2 enthält 3b noch nicht) und eine höhere Versionsnummer für das nächste Windows-Paket. Vorlage für das
+eigenen Windows-Rechner installiert und angemeldet (2026-11-10). Offen: ein Installer 0.1.3 und
+damit am eigenen Rechner die Probe von 3b und der Korrekturen aus der Gesamtprüfung (Liste in `PLAN.md`, „Gesamtprüfung“;
+alles in einem Termin). Vorlage für das
 Inventar war das PowerShell-Skript aus opensecmon (`contrib/opensecmon-agent.ps1`).
 
 ## 1. Was auf dem Windows-Rechner installiert sein muss
@@ -146,7 +147,7 @@ Get-Service opensecagent                           # Running
 sc.exe qc opensecagent                             # AUTO_START (DELAYED), LocalSystem, "...\opensecagent.exe" run
 sc.exe qfailure opensecagent                       # Neustart nach 60 s, 60 s, 300 s; Zähler nach 86400 s zurück
 icacls $env:ProgramData\opensecagent               # nur NT AUTHORITY\SYSTEM und VORDEFINIERT\Administratoren
-Get-Content $env:ProgramData\opensecagent\opensecagent.log   # "opensecagent 0.1.2 started"
+Get-Content $env:ProgramData\opensecagent\opensecagent.log   # "opensecagent 0.1.3 started"
 Restart-Service opensecagent                       # "stopped", dann wieder "started"
 target\release\opensecagent.exe service-uninstall  # stoppt und entfernt den Dienst; der Ordner bleibt
 ```
