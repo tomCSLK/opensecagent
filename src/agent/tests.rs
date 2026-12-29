@@ -330,6 +330,7 @@ fn inventory() -> Inventory {
             winget_id: None,
             scope: Some("machine"),
         }],
+        unread: Vec::new(),
     }
 }
 
@@ -646,8 +647,8 @@ async fn an_unreachable_opensecmon_is_a_plain_error() {
 
 #[test]
 fn the_report_body_is_stable() {
-    let a = report_body(&inventory(), AgentInfo::this());
-    let b = report_body(&inventory(), AgentInfo::this());
+    let a = report_body(&inventory(), AgentInfo::this(), &[]);
+    let b = report_body(&inventory(), AgentInfo::this(), &[]);
     assert_eq!(a, b, "the same inventory gives the same hash");
     let json: serde_json::Value = serde_json::from_slice(&a).unwrap();
     assert_eq!(json["agent"]["name"], "opensecagent");
@@ -764,4 +765,58 @@ async fn without_a_trust_store_the_pinned_certificate_is_enough() {
     assert!(fake.seen().is_empty());
     agent.enroll(&fake.pinned_code(), "laptop").await.unwrap();
     agent.report(&inventory(), false).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_be_read_is_named_in_the_report() {
+    let fake = Fake::self_signed().await;
+    let (agent, _dir) = fake.agent();
+    agent.enroll(&fake.pinned_code(), "laptop").await.unwrap();
+    let mut inventory = inventory();
+    let note = |kind, source: &str, keep| Unread {
+        kind,
+        source: source.into(),
+        why: format!("{source} could not be read"),
+        keep,
+    };
+    inventory.unread = vec![
+        note("snap", "snap", Keep::Always),
+        note("flatpak", "/home/anna", Keep::ForNow),
+        note("size", "size", Keep::No),
+    ];
+    let named = |fake: &Fake| {
+        let seen = fake.seen();
+        let full = seen.iter().rev().find(|s| s.gzip).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&full.body).unwrap();
+        body["incomplete"].clone()
+    };
+    agent.report(&inventory, false).await.unwrap();
+    assert_eq!(named(&fake), serde_json::json!(["flatpak", "snap"]));
+    let status = agent.status().await.unwrap();
+    assert_eq!(status.state.unread.len(), 3);
+    assert_eq!(status.state.last_error, None);
+
+    // A report that did not arrive does not count.
+    fake.state().force = Some((503, None, "{}".into()));
+    the_error(agent.report(&inventory, false).await);
+    assert_eq!(agent.store().state().unread_reports["/home/anna"], 1);
+
+    // After a day of reports what one user broke is left out; the snaps stay for as long as it takes.
+    let mut state = agent.store().state();
+    state
+        .unread_reports
+        .insert("/home/anna".into(), KEEP_REPORTS - 1);
+    agent.store().save_state(&state).unwrap();
+    agent.report(&inventory, true).await.unwrap();
+    assert_eq!(named(&fake), serde_json::json!(["flatpak", "snap"]));
+    let r = agent.report(&inventory, false).await.unwrap();
+    assert!(!r.short, "the report changed");
+    assert_eq!(named(&fake), serde_json::json!(["snap"]));
+
+    // Readable again: the count starts anew, and the field is gone.
+    inventory.unread.clear();
+    agent.report(&inventory, false).await.unwrap();
+    assert_eq!(named(&fake), serde_json::Value::Null);
+    let state = agent.store().state();
+    assert!(state.unread.is_empty() && state.unread_reports.is_empty());
 }

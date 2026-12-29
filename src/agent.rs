@@ -1,5 +1,6 @@
 //! What the agent does: enroll with an enrollment code, report the inventory, ask for its status.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,11 +14,14 @@ use sha2::{Digest, Sha256};
 use crate::api::{self, AgentInfo, ApiError, ReportResponse, StatusResponse, Warning};
 use crate::code::{self, CodeError};
 use crate::http::{Body, Client, HttpError};
-use crate::inventory::{Inventory, InventoryError, Item, Os};
+use crate::inventory::{Inventory, InventoryError, Item, Keep, Os, Unread};
 use crate::store::{Enrollment, State, Store, Token};
 
 /// Wait when opensecmon asks for one without saying how long.
 const DEFAULT_WAIT_S: u64 = 60;
+/// For so many reports in a row (a day at every 15 minutes) the entries of a list that cannot be read stay in
+/// opensecmon ([`Keep::ForNow`]). Reports are counted, not hours: a laptop may be off for a week in between.
+const KEEP_REPORTS: u32 = 96;
 
 /// Why something did not work, in words for the user.
 #[derive(Debug, thiserror::Error)]
@@ -235,7 +239,9 @@ impl Agent {
         if state.revoked {
             return Err(Error::Revoked);
         }
-        let body = report_body(inventory, AgentInfo::this());
+        let mut unread_reports = state.unread_reports.clone();
+        let incomplete = incomplete(&inventory.unread, &mut unread_reports);
+        let body = report_body(inventory, AgentInfo::this(), &incomplete);
         let hash = sha256_hex(&body);
         let result = async {
             let client = (self.connect)(&enrollment.address, enrollment.pin())?;
@@ -280,6 +286,8 @@ impl Agent {
                 state.last_report = Some(now());
                 state.next_report_s = Some(response.next_report_s);
                 state.last_error = None;
+                state.unread_reports = unread_reports;
+                state.unread = inventory.unread.iter().map(|u| u.why.clone()).collect();
                 self.keep_state(&state);
                 Ok(Reported {
                     status: response.status,
@@ -380,6 +388,27 @@ impl Agent {
     }
 }
 
+/// The types of entries named as `incomplete` in the report: opensecmon keeps the entries it has of them. Counts the
+/// reports for which each list could not be read; a list that can be read again starts anew.
+fn incomplete(unread: &[Unread], reports: &mut BTreeMap<String, u32>) -> Vec<&'static str> {
+    let sources: BTreeSet<&str> = unread.iter().map(|u| u.source.as_str()).collect();
+    reports.retain(|source, _| sources.contains(source.as_str()));
+    for source in sources {
+        let n = reports.entry(source.to_owned()).or_default();
+        *n = n.saturating_add(1);
+    }
+    let kinds: BTreeSet<&'static str> = unread
+        .iter()
+        .filter(|u| match u.keep {
+            Keep::Always => true,
+            Keep::ForNow => reports.get(&u.source).is_none_or(|n| *n <= KEEP_REPORTS),
+            Keep::No => false,
+        })
+        .map(|u| u.kind)
+        .collect();
+    kinds.into_iter().collect()
+}
+
 /// The JSON report, exactly as sent (and hashed).
 #[derive(Serialize)]
 struct ReportBody<'a> {
@@ -391,9 +420,16 @@ struct ReportBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     dpkg: Option<&'a str>,
     items: &'a [Item],
+    /// Types of `items` whose list is not complete this time.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    incomplete: &'a [&'static str],
 }
 
-pub fn report_body(inventory: &Inventory, agent: AgentInfo) -> Vec<u8> {
+pub fn report_body(
+    inventory: &Inventory,
+    agent: AgentInfo,
+    incomplete: &[&'static str],
+) -> Vec<u8> {
     serde_json::to_vec(&ReportBody {
         schema: api::SCHEMA,
         agent,
@@ -401,6 +437,7 @@ pub fn report_body(inventory: &Inventory, agent: AgentInfo) -> Vec<u8> {
         os: &inventory.os,
         dpkg: inventory.dpkg.as_deref(),
         items: &inventory.items,
+        incomplete,
     })
     .expect("plain data")
 }

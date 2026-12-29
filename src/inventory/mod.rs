@@ -68,6 +68,79 @@ pub struct Inventory {
     /// Linux with dpkg: the package lines as `dpkg-query` writes them.
     pub dpkg: Option<String>,
     pub items: Vec<Item>,
+    /// What could not be read, or was left out.
+    pub unread: Vec<Unread>,
+}
+
+/// A list that could not be read completely. The rest is reported all the same: one broken source must not silence
+/// the computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    /// The type of the entries it holds, as `type` of [`Item`].
+    pub kind: &'static str,
+    /// Which list, the same in every round (a folder, the SID of a user). Stays on the computer.
+    pub source: String,
+    /// What happened, for the log and `status`.
+    pub why: String,
+    pub keep: Keep,
+}
+
+/// What opensecmon should do with the entries it knows from a list that could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// They stay until the list can be read again.
+    Always,
+    /// They stay for a day, so that a short trouble does not remove them; then they go. For what one user can break
+    /// for good, or what may never work again (a damaged profile): otherwise removed programs would stay for ever.
+    ForNow,
+    /// They go: the list is left out on purpose.
+    No,
+}
+
+/// Notes a list that could not be read, once per list.
+fn unread(list: &mut Vec<Unread>, kind: &'static str, source: &str, why: String, keep: Keep) {
+    if !list.iter().any(|u| u.kind == kind && u.source == source) {
+        list.push(Unread {
+            kind,
+            source: source.to_owned(),
+            why,
+            keep,
+        });
+    }
+}
+
+/// At most this many entries of one user are reported, so that one user cannot fill the report of the computer.
+const USER_ITEMS_MAX: usize = 1000;
+/// Limits of a report as a whole, below those of opensecmon (50,000 entries, 8 MB with the package list).
+const ITEMS_MAX: usize = 20_000;
+const ITEMS_MAX_BYTES: usize = 5 * 1024 * 1024;
+
+/// The items in their fixed order ([`sorted`]), as many as a report can carry: first those of the machine, so that
+/// no user can push them out.
+fn fit(items: Vec<Item>, list: &mut Vec<Unread>, max: usize, max_bytes: usize) -> Vec<Item> {
+    let (mut user, mut kept): (Vec<Item>, Vec<Item>) = sorted(items)
+        .into_iter()
+        .partition(|i| i.scope == Some("user") && i.kind != "appx");
+    kept.append(&mut user);
+    let all = kept.len();
+    let mut bytes = 0;
+    let fits = kept
+        .iter()
+        .take(max)
+        .take_while(|i| {
+            bytes += serde_json::to_vec(i).map_or(0, |b| b.len() + 1);
+            bytes <= max_bytes
+        })
+        .count();
+    if fits < all {
+        kept.truncate(fits);
+        let why = format!(
+            "more programs than a report can carry: {} are left out",
+            all - fits
+        );
+        unread(list, "size", "size", why, Keep::No);
+    }
+    sorted(kept)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -142,6 +215,36 @@ mod tests {
         assert_eq!(clean_hostname("PC-WOHNZIMMER"), "PC-WOHNZIMMER");
         assert_eq!(clean_hostname("a b\"c\n$(x)"), "abcx");
         assert_eq!(clean_hostname(&"a".repeat(300)).len(), 253);
+    }
+
+    #[test]
+    fn a_full_report_keeps_the_programs_of_the_machine() {
+        let item = |id: String, scope| Item {
+            kind: "win",
+            name: id.clone(),
+            id,
+            version: "1".into(),
+            publisher: None,
+            winget_id: None,
+            scope: Some(scope),
+        };
+        let items: Vec<Item> = (0..50)
+            .map(|n| item(format!("a{n}"), "user"))
+            .chain((0..20).map(|n| item(format!("z{n}"), "machine")))
+            .collect();
+        let machine = |list: &[Item]| list.iter().filter(|i| i.scope == Some("machine")).count();
+        let mut unread = Vec::new();
+        let all = fit(items.clone(), &mut unread, 100, 1 << 20);
+        assert_eq!((all.len(), unread.len()), (70, 0));
+        assert_eq!(all, sorted(items.clone()));
+        let some = fit(items.clone(), &mut unread, 30, 1 << 20);
+        assert_eq!((some.len(), machine(&some)), (30, 20));
+        assert_eq!(some, sorted(some.clone()));
+        assert_eq!((unread.len(), unread[0].keep), (1, Keep::No));
+        assert!(unread[0].why.contains("40 are left out"), "{unread:?}");
+        let small = fit(items, &mut unread, 100, 2000);
+        assert_eq!(machine(&small), 20);
+        assert!(small.len() < 40);
     }
 
     #[test]

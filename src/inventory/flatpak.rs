@@ -9,19 +9,19 @@
 //! symlink to a file of root or of another user is skipped, and a FIFO cannot block the agent. Only the ID, the
 //! name and the version of an app leave the computer.
 //!
-//! If the Flatpaks of a user cannot be read (the service lacks `CAP_DAC_READ_SEARCH`, e.g. in a container), the
-//! report waits: leaving them out would remove their assets in opensecmon. Homes on a network file system are the
-//! exception, as root may never read them there (NFS with `root_squash`): they are named in the journal once and
-//! left out.
+//! If the Flatpaks of a user cannot be read (the service lacks `CAP_DAC_READ_SEARCH`, e.g. in a container, or the
+//! user broke the folder), the report names Flatpaks as incomplete for a day, so opensecmon keeps those it knows;
+//! after that they are left out, as no user may keep the list from being cleaned up for ever. Homes on a network
+//! file system are left out at once, as root may never read them there (NFS with `root_squash`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
-use super::{InventoryError, Item, field};
+use super::{Item, Keep, USER_ITEMS_MAX, Unread, field, unread};
 
 const SYSTEM: &str = "/var/lib/flatpak";
 const INSTALLATIONS_D: &str = "/etc/flatpak/installations.d";
@@ -29,16 +29,18 @@ const PASSWD: &str = "/etc/passwd";
 const MOUNTINFO: &str = "/proc/self/mountinfo";
 const MOUNTINFO_MAX: u64 = 4 * 1024 * 1024;
 const HOMES: &str = "/home";
-/// Range of the user IDs of people (as `UID_MIN`/`UID_MAX` in `/etc/login.defs`).
+/// The first user ID of people (`UID_MIN` in `/etc/login.defs`). There is no upper end: users of a directory
+/// service (SSSD, Winbind) and of systemd-homed have IDs above `UID_MAX`.
 const UID_MIN: u32 = 1000;
-const UID_MAX: u32 = 60000;
+/// `nobody`, and "no ID" in 16 and 32 bits.
+const NO_USER: [u32; 3] = [65534, 65535, u32::MAX];
 const HOMES_MAX: usize = 1000;
 const APPS_MAX: usize = 2000;
 const BRANCHES_MAX: usize = 16;
 const METADATA_MAX: u64 = 64 * 1024;
 const METAINFO_MAX: u64 = 2 * 1024 * 1024;
-/// `O_NONBLOCK` on x86_64 and aarch64 Linux: opening a FIFO returns at once instead of waiting for a writer.
-const O_NONBLOCK: i32 = 0o4000;
+/// `O_PATH` on x86_64 and aarch64 Linux: names a file without opening it.
+const O_PATH: i32 = 0o10_000_000;
 
 /// A Flatpak installation: its folder and, for the installation of a user, the user ID its files must belong to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,64 +49,65 @@ struct Installation {
     user: Option<u32>,
 }
 
-/// Homes on a network file system already named in the journal (once per run of the service).
-static NAMED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-
-/// The apps of all installations; an error if the Flatpaks of a user on a local file system cannot be read.
-pub fn apps() -> Result<Vec<Item>, InventoryError> {
-    let list = installations(
+/// The apps of all installations.
+pub fn apps(list: &mut Vec<Unread>) -> Vec<Item> {
+    let all = installations(
         Path::new(SYSTEM),
         Path::new(INSTALLATIONS_D),
         Path::new(PASSWD),
         Path::new(HOMES),
     );
     let mountinfo = read_file(Path::new(MOUNTINFO), None, MOUNTINFO_MAX).unwrap_or_default();
-    let (items, skipped) = apps_of(&list, &mountinfo)
-        .map_err(|e| InventoryError::Read("the Flatpaks of the users", e))?;
-    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-    for (dir, why) in skipped {
-        if named.insert(dir.clone()) {
-            println!(
-                "the Flatpaks in {} are left out: {why} (a home on a network file system, which root may not read)",
-                dir.display()
-            );
-        }
-    }
-    Ok(items)
+    apps_of(&all, &mountinfo, list)
 }
 
-/// User installations left out, with the reason.
-type Skipped = Vec<(PathBuf, String)>;
-
-/// The apps of the installations, and the user installations left out because they are on a network file system
-/// and cannot be read.
-fn apps_of(list: &[Installation], mountinfo: &str) -> Result<(Vec<Item>, Skipped), String> {
+/// The apps of the installations; notes those that cannot be read.
+fn apps_of(all: &[Installation], mountinfo: &str, list: &mut Vec<Unread>) -> Vec<Item> {
     let mut items = Vec::new();
-    let mut skipped = Vec::new();
-    for inst in list {
-        if inst.user.is_some() {
-            match has_apps(&inst.dir) {
-                Ok(false) => continue,
-                Ok(true) => {}
-                Err(e) if mount_type(mountinfo, &inst.dir).is_some_and(|t| is_network_fs(&t)) => {
-                    skipped.push((inst.dir.clone(), e.to_string()));
-                    continue;
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "{}: {e}; leaving them out would remove them from opensecmon (run it as root; the \
-                         service needs the capability CAP_DAC_READ_SEARCH, in a container --cap-add DAC_READ_SEARCH)",
-                        inst.dir.display()
-                    ));
-                }
+    for inst in all {
+        let source = inst.dir.to_string_lossy();
+        match has_apps(&inst.dir) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(e) => {
+                let dir = inst.dir.display();
+                let (why, keep) = if inst.user.is_none() {
+                    (
+                        format!("the Flatpaks in {dir} could not be read: {e}"),
+                        Keep::Always,
+                    )
+                } else if mount_type(mountinfo, &inst.dir).is_some_and(|t| is_network_fs(&t)) {
+                    let why = format!(
+                        "the Flatpaks in {dir} are left out: {e} (a home on a network file system, which root \
+                         may not read)"
+                    );
+                    (why, Keep::No)
+                } else {
+                    let why = format!(
+                        "the Flatpaks in {dir} could not be read: {e} (run it as root; the service needs the \
+                         capability CAP_DAC_READ_SEARCH, in a container --cap-add DAC_READ_SEARCH)"
+                    );
+                    (why, Keep::ForNow)
+                };
+                unread(list, "flatpak", &source, why, keep);
+                continue;
             }
         }
-        items.extend(apps_in(inst));
+        let mut apps = apps_in(inst);
+        if inst.user.is_some() && apps.len() > USER_ITEMS_MAX {
+            apps.truncate(USER_ITEMS_MAX);
+            let why = format!(
+                "more than {USER_ITEMS_MAX} Flatpaks in {}: the others are left out",
+                inst.dir.display()
+            );
+            unread(list, "flatpak", &source, why, Keep::No);
+        }
+        items.extend(apps);
     }
-    Ok((items, skipped))
+    items
 }
 
-/// Whether an installation of a user has an `app` folder the agent can list; `Ok(false)` if there is none.
+/// Whether an installation has an `app` folder the agent can list; `Ok(false)` if there is none.
 fn has_apps(dir: &Path) -> io::Result<bool> {
     let absent = |e: &io::Error| {
         matches!(
@@ -255,7 +258,7 @@ fn user_homes(passwd: &Path, homes: &Path) -> Vec<(PathBuf, u32)> {
                 continue;
             };
             if let Ok(uid) = uid.parse::<u32>()
-                && (UID_MIN..UID_MAX).contains(&uid)
+                && is_person(uid)
                 && home.starts_with('/')
                 && *home != "/"
             {
@@ -263,20 +266,39 @@ fn user_homes(passwd: &Path, homes: &Path) -> Vec<(PathBuf, u32)> {
             }
         }
     }
-    if let Ok(entries) = fs::read_dir(homes) {
-        for entry in entries.flatten().take(HOMES_MAX) {
-            if let Ok(md) = entry.path().symlink_metadata()
-                && md.is_dir()
-                && (UID_MIN..UID_MAX).contains(&md.uid())
-            {
-                found.entry(entry.path()).or_insert(md.uid());
+    // Winbind puts the homes of a domain into a folder of their own (`/home/<domain>/<user>`), which belongs to root.
+    for (dir, uid) in folders(homes) {
+        if is_person(uid) {
+            found.entry(dir).or_insert(uid);
+        } else if uid == 0 {
+            for (home, uid) in folders(&dir).into_iter().filter(|(_, uid)| is_person(*uid)) {
+                found.entry(home).or_insert(uid);
             }
         }
     }
     found.into_iter().take(HOMES_MAX).collect()
 }
 
-/// The deployed apps of an installation.
+/// The folders in a folder (no links) with the user ID they belong to.
+fn folders(dir: &Path) -> Vec<(PathBuf, u32)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .take(HOMES_MAX)
+        .filter_map(|e| {
+            let md = e.path().symlink_metadata().ok()?;
+            md.is_dir().then(|| (e.path(), md.uid()))
+        })
+        .collect()
+}
+
+fn is_person(uid: u32) -> bool {
+    uid >= UID_MIN && !NO_USER.contains(&uid)
+}
+
+/// The deployed apps of an installation (of a user, not many more than are reported).
 fn apps_in(inst: &Installation) -> Vec<Item> {
     let mut out = Vec::new();
     for id in names(&inst.dir.join("app"), APPS_MAX) {
@@ -292,6 +314,9 @@ fn apps_in(inst: &Installation) -> Vec<Item> {
                 let active = app.join(&arch).join(&branch).join("active");
                 if let Some(item) = deployed(&active, &id, inst.user) {
                     out.push(item);
+                }
+                if inst.user.is_some() && out.len() > USER_ITEMS_MAX {
+                    return out;
                 }
             }
         }
@@ -342,17 +367,20 @@ fn names(dir: &Path, max: usize) -> Vec<String> {
     out
 }
 
-/// A regular file of at most `max` bytes, owned by `user` if given; anything else is `None`.
+/// A regular file of at most `max` bytes, owned by `user` if given; anything else is `None`. The file is checked
+/// before it is opened: opening a FIFO waits, and opening a device a user's link points to can have an effect.
 fn read_file(path: &Path, user: Option<u32>, max: u64) -> Option<String> {
-    let file: File = OpenOptions::new()
+    let place = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NONBLOCK)
+        .custom_flags(O_PATH)
         .open(path)
         .ok()?;
-    let md = file.metadata().ok()?;
+    let md = place.metadata().ok()?;
     if !md.is_file() || md.len() > max || user.is_some_and(|uid| md.uid() != uid) {
         return None;
     }
+    // the very file that was checked, whatever `path` names by now
+    let file = File::open(format!("/proc/self/fd/{}", place.as_raw_fd())).ok()?;
     let mut bytes = Vec::new();
     file.take(max).read_to_end(&mut bytes).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
@@ -468,7 +496,8 @@ fn unescape(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        // an entity is short; compared as bytes, as the text may be cut inside a character
+        let Some(semi) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -542,6 +571,9 @@ mod tests {
         assert_eq!(metainfo(""), (None, None));
         assert_eq!(metainfo("<component><name>"), (None, None));
         assert_eq!(metainfo("not xml at all < > &"), (None, None));
+        // an ampersand with a character of two bytes across the 12th byte
+        assert_eq!(unescape("&aaaaaaaaaaä b &amp; c"), "&aaaaaaaaaaä b & c");
+        assert_eq!(unescape("&ä;"), "&ä;");
         // A version with control characters is cleaned, an overlong one cut.
         let xml = format!(
             "<component><releases><release version=\"{}\x07\"/></releases></component>",
@@ -727,8 +759,8 @@ mod tests {
                 user: Some(1001),
             },
         ];
-        // The test folder belongs to the user running the tests; in /home it counts only in the range of people.
-        if (UID_MIN..UID_MAX).contains(&uid) {
+        // The test folder belongs to the user running the tests; in /home it counts only if that is a person.
+        if is_person(uid) {
             expected.push(Installation {
                 dir: root.join("home/ben/.local/share/flatpak"),
                 user: Some(uid),
@@ -769,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_flatpaks_of_a_user_hold_the_report_back() {
+    fn unreadable_flatpaks_of_a_user_are_noted() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home/anna");
@@ -786,31 +818,86 @@ mod tests {
                 user: Some(uid),
             },
         ];
-        let (items, skipped) = apps_of(&list, "").unwrap();
-        assert_eq!(items.len(), 1);
-        assert!(skipped.is_empty());
+        let mut unread = Vec::new();
+        assert_eq!(apps_of(&list, "", &mut unread).len(), 1);
+        assert_eq!(unread, []);
 
         fs::set_permissions(&home, fs::Permissions::from_mode(0o000)).unwrap();
         let unreadable = fs::read_dir(&inst).is_err();
         if unreadable {
-            // On a local file system the report waits.
-            let e = apps_of(&list, "").unwrap_err();
-            assert!(e.contains("CAP_DAC_READ_SEARCH"), "{e}");
+            // On a local file system opensecmon keeps what it knows for now.
+            assert!(apps_of(&list, "", &mut unread).is_empty());
+            assert_eq!((unread.len(), unread[0].keep), (1, Keep::ForNow));
+            assert!(unread[0].why.contains("CAP_DAC_READ_SEARCH"), "{unread:?}");
+            unread.clear();
             // On a network file system the home is left out and named.
             let info = format!(
                 "41 1 0:51 / {} rw - nfs4 server:/home rw\n",
                 dir.path().join("home").display()
             );
-            let (items, skipped) = apps_of(&list, &info).unwrap();
-            assert!(items.is_empty());
-            assert_eq!(skipped.len(), 1);
-            assert_eq!(skipped[0].0, inst);
+            assert!(apps_of(&list, &info, &mut unread).is_empty());
+            assert_eq!((unread.len(), unread[0].keep), (1, Keep::No));
+            assert_eq!(unread[0].source, inst.to_string_lossy());
         }
         fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
         // Run as root (which reads anything) the check above cannot happen.
         assert!(
             unreadable || std::env::var("USER").as_deref() == Ok("root") || my_uid(dir.path()) == 0
         );
+    }
+
+    #[test]
+    fn a_broken_folder_of_a_user_does_not_stop_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = Some(my_uid(dir.path()));
+        let system = dir.path().join("system");
+        deploy(&system, "org.example.App", "stable", None);
+        // a link that points at itself
+        let broken = dir.path().join("broken");
+        std::os::unix::fs::symlink(&broken, &broken).unwrap();
+        let list = [
+            Installation {
+                dir: system,
+                user: None,
+            },
+            Installation {
+                dir: broken.join("flatpak"),
+                user: uid,
+            },
+        ];
+        let mut unread = Vec::new();
+        assert_eq!(apps_of(&list, "", &mut unread).len(), 1);
+        assert_eq!((unread.len(), unread[0].keep), (1, Keep::ForNow));
+    }
+
+    #[test]
+    fn a_user_cannot_fill_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..USER_ITEMS_MAX + 5 {
+            deploy(dir.path(), &format!("org.example.App{n}"), "stable", None);
+        }
+        let mut inst = Installation {
+            dir: dir.path().to_owned(),
+            user: Some(my_uid(dir.path())),
+        };
+        let mut unread = Vec::new();
+        let items = apps_of(std::slice::from_ref(&inst), "", &mut unread);
+        assert_eq!(items.len(), USER_ITEMS_MAX);
+        assert_eq!((unread.len(), unread[0].keep), (1, Keep::No));
+        inst.user = None;
+        unread.clear();
+        let items = apps_of(std::slice::from_ref(&inst), "", &mut unread);
+        assert_eq!((items.len(), unread.len()), (USER_ITEMS_MAX + 5, 0));
+    }
+
+    #[test]
+    fn people_have_ids_from_1000_on() {
+        for uid in [1000, 60_001, 60_500, 1_200_001, 1_967_400_500] {
+            assert!(is_person(uid), "{uid}");
+        }
+        for uid in [0, 999, 65_534, 65_535, u32::MAX] {
+            assert!(!is_person(uid), "{uid}");
+        }
     }
 
     /// On the developer's machine: the same apps as `flatpak list` shows for the system installation.

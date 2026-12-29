@@ -9,6 +9,7 @@
 //! inherit it. Files are replaced through a temporary file in the same folder, so a crash never leaves half a token
 //! behind.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -113,6 +114,12 @@ pub struct State {
     pub revoked: bool,
     /// The last failure in words, for `status`; cleared by the next success.
     pub last_error: Option<String>,
+    /// What could not be read for the last report, in words, for `status`.
+    #[serde(default)]
+    pub unread: Vec<String>,
+    /// The lists that could not be read, with the number of reports since ([`crate::inventory::Keep::ForNow`]).
+    #[serde(default)]
+    pub unread_reports: BTreeMap<String, u32>,
 }
 
 /// The agent's folder.

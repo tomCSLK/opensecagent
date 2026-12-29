@@ -3,7 +3,9 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use super::{Inventory, InventoryError, Os, flatpak, snap};
 
@@ -11,6 +13,8 @@ use super::{Inventory, InventoryError, Os, flatpak, snap};
 const OS_RELEASE_MAX: u64 = 16 * 1024;
 /// opensecmon takes at most 8 MB per report; a package list is far below that.
 const DPKG_MAX: u64 = 8 * 1024 * 1024;
+/// A program of the system that takes longer is stopped.
+const RUN_MAX: Duration = Duration::from_secs(60);
 /// The format of the package lines, the same as in the inventory script of opensecmon.
 const DPKG_FORMAT: &str =
     "${db:Status-Abbrev}\\t${Package}\\t${Version}\\t${source:Package}\\t${source:Version}\\n";
@@ -23,6 +27,11 @@ pub fn collect() -> Result<Inventory, InventoryError> {
         .map(|k| k.trim().to_owned())
         .filter(|k| is_kernel_release(k));
     let reboot_required = kernel.is_some() && Path::new("/var/run/reboot-required").exists();
+    let dpkg = dpkg_packages()?;
+    let mut unread = Vec::new();
+    let mut items = snap::snaps(&mut unread);
+    items.extend(flatpak::apps(&mut unread));
+    let items = super::fit(items, &mut unread, super::ITEMS_MAX, super::ITEMS_MAX_BYTES);
     Ok(Inventory {
         hostname: super::hostname(),
         os: Os {
@@ -34,12 +43,9 @@ pub fn collect() -> Result<Inventory, InventoryError> {
             arch: std::env::consts::ARCH.to_owned(),
             ..Os::default()
         },
-        dpkg: Some(dpkg_packages()?),
-        items: super::sorted({
-            let mut items = snap::snaps()?;
-            items.extend(flatpak::apps()?);
-            items
-        }),
+        dpkg: Some(dpkg),
+        items,
+        unread,
     })
 }
 
@@ -91,6 +97,16 @@ fn dpkg_packages() -> Result<String, InventoryError> {
 /// Runs a program of the system with the C locale and reads at most `max` bytes of its output; `None` if the
 /// program is not installed. Its output is data: it is only parsed, never run.
 pub(super) fn run(program: &str, args: &[&str], max: u64) -> Result<Option<String>, String> {
+    run_within(program, args, max, RUN_MAX)
+}
+
+fn run_within(
+    program: &str,
+    args: &[&str],
+    max: u64,
+    limit: Duration,
+) -> Result<Option<String>, String> {
+    let deadline = Instant::now() + limit;
     let mut child = match Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
@@ -104,18 +120,34 @@ pub(super) fn run(program: &str, args: &[&str], max: u64) -> Result<Option<Strin
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    let mut bytes = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .expect("piped")
-        .take(max + 1)
-        .read_to_end(&mut bytes);
-    if read.is_err() || bytes.len() as u64 > max {
-        let _ = child.kill();
+    // Read in a thread of its own: a program that hangs, or leaves its output open to another one, must not keep
+    // the service from going on.
+    let stdout = child.stdout.take().expect("piped");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = stdout.take(max + 1).read_to_end(&mut bytes);
+        let _ = tx.send(read.map(|_| bytes));
+    });
+    let too_long = || format!("{program} did not end within {} s", limit.as_secs());
+    let bytes = match rx.recv_timeout(limit) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => {
+            stop(&mut child);
+            return Err(e.to_string());
+        }
+        Err(_) => {
+            stop(&mut child);
+            return Err(too_long());
+        }
+    };
+    if bytes.len() as u64 > max {
+        stop(&mut child);
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    read.map_err(|e| e.to_string())?;
+    let Some(status) = wait_until(&mut child, deadline).map_err(|e| e.to_string())? else {
+        stop(&mut child);
+        return Err(too_long());
+    };
     if bytes.len() as u64 > max {
         return Err(format!(
             "the output of {program} is larger than {max} bytes"
@@ -127,9 +159,53 @@ pub(super) fn run(program: &str, args: &[&str], max: u64) -> Result<Option<Strin
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+/// Stops a program and waits a moment for its end (one stuck in the kernel is left behind).
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let _ = wait_until(child, Instant::now() + Duration::from_secs(2));
+}
+
+/// Waits for the end of a program; `None` if it still runs at `deadline`.
+fn wait_until(child: &mut Child, deadline: Instant) -> std::io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_that_hang_are_stopped() {
+        let run =
+            |script: &str, max| run_within("sh", &["-c", script], max, Duration::from_millis(500));
+        assert_eq!(run("echo hello", 100), Ok(Some("hello\n".into())));
+        assert!(run("exit 3", 100).unwrap_err().contains("exit status: 3"));
+        assert!(run("echo hello", 3).unwrap_err().contains("larger than 3"));
+        let missing = run_within("opensecagent-missing", &[], 1, Duration::from_secs(1));
+        assert_eq!(missing, Ok(None));
+        let start = Instant::now();
+        for script in [
+            "exec sleep 20",
+            // closes its output, but does not end
+            "exec sleep 20 >&-",
+            // ends, but another program keeps the output open
+            "sleep 20 & exit 0",
+        ] {
+            let e = run(script, 100).unwrap_err();
+            assert!(e.contains("did not end"), "{script}: {e}");
+        }
+        // more output than wanted, without an end
+        assert!(run("exec cat /dev/zero", 100).is_err());
+        assert!(start.elapsed() < Duration::from_secs(8));
+    }
 
     #[test]
     fn kernel_releases_are_checked_as_opensecmon_does() {
@@ -172,15 +248,7 @@ mod tests {
         if !Path::new("/usr/bin/dpkg-query").exists() || !Path::new("/etc/os-release").exists() {
             return;
         }
-        use std::os::unix::fs::MetadataExt;
-        let root = std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
-        let inv = match collect() {
-            Ok(inv) => inv,
-            // Without root the Flatpaks of other users cannot be read (CI runners have a second home): the report
-            // must wait then.
-            Err(InventoryError::Read("the Flatpaks of the users", _)) if !root => return,
-            Err(e) => panic!("{e}"),
-        };
+        let inv = collect().unwrap();
         assert_eq!(inv.os.family, "linux");
         assert!(inv.os.os_release.unwrap().contains("ID="));
         for item in &inv.items {

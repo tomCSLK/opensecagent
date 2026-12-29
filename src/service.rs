@@ -183,6 +183,10 @@ async fn round(agent: &Agent, reader: &mut Reader, idle: &mut Idle) -> Round {
             return Round::Failed;
         }
     };
+    let known = agent.state().unread;
+    for u in inventory.unread.iter().filter(|u| !known.contains(&u.why)) {
+        log::note(format_args!("note: {}", u.why));
+    }
     match agent.report(&inventory, false).await {
         Ok(r) => {
             if r.short {
@@ -367,6 +371,7 @@ mod tests {
             os: inventory::Os::default(),
             dpkg: None,
             items: Vec::new(),
+            unread: Vec::new(),
         })
     }
 

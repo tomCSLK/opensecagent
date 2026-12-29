@@ -165,7 +165,8 @@ async fn run(command: Command, agent: Agent, default_dir: bool) -> Result<(), Er
         Command::Status => status(&agent).await,
         Command::Inventory => {
             let inventory = inventory::collect()?;
-            let body = agent::report_body(&inventory, api::AgentInfo::this());
+            note_unread(&inventory);
+            let body = agent::report_body(&inventory, api::AgentInfo::this(), &[]);
             let value: serde_json::Value = serde_json::from_slice(&body).expect("own JSON");
             let text = serde_json::to_string_pretty(&value).expect("own JSON");
             // The reader may have seen enough (`| head`).
@@ -321,8 +322,16 @@ fn collect(agent: &Agent) -> Result<inventory::Inventory, Error> {
     })
 }
 
+/// Tells on standard error what could not be read.
+fn note_unread(inventory: &inventory::Inventory) {
+    for u in &inventory.unread {
+        log::note(format_args!("note: {}", u.why));
+    }
+}
+
 async fn report(agent: &Agent, full: bool) -> Result<(), Error> {
     let inventory = collect(agent)?;
+    note_unread(&inventory);
     let r = agent.report(&inventory, full).await?;
     let what = match (r.status.as_str(), r.short) {
         ("unchanged", true) => "unchanged since the last report (sent its hash only)".to_owned(),
@@ -353,6 +362,9 @@ async fn status(agent: &Agent) -> Result<(), Error> {
     );
     if let Some(e) = &s.state.last_error {
         println!("Last error:   {e}");
+    }
+    for why in &s.state.unread {
+        println!("Incomplete:   {why}");
     }
     match s.remote {
         Ok(remote) => {

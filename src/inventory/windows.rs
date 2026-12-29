@@ -9,15 +9,16 @@
 //!   of their own, as the Python install manager installs them.
 //! - `appx`: the store apps of all users, without frameworks and resource packages.
 //!
+//! What cannot be read is noted, and the report names the type as incomplete: opensecmon then keeps the entries it
+//! knows, for what belongs to one user only for a day (`Keep`).
+//!
 //! Values of the registry and of the store apps are data: they are only cut to the limits of the API.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::hive::{self, Hive, Snapshot};
-use super::{Inventory, InventoryError, Item, Os, field};
+use super::{Inventory, InventoryError, Item, Keep, Os, USER_ITEMS_MAX, Unread, field, unread};
 
-/// opensecmon takes at most this many entries per report (docs/agent-api.md there).
-const MAX_ITEMS: usize = 50_000;
 const CURRENT_VERSION: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 const UNINSTALL: &str = r"Microsoft\Windows\CurrentVersion\Uninstall";
 const PROFILE_LIST: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
@@ -28,8 +29,9 @@ const USER_PLACES: [&str; 2] = [
 ];
 
 pub fn collect() -> Result<Inventory, InventoryError> {
-    let mut notes = Vec::new();
-    let offline = offline_users(&SystemRegistry, &read_hive_file, &mut notes);
+    let mut list = Vec::new();
+    let signed_in = signed_in(&SystemRegistry, &mut list);
+    let offline = offline_users(&SystemRegistry, &signed_in, &read_hive_file, &mut list);
     let registry = WithOffline {
         live: &SystemRegistry,
         offline,
@@ -38,21 +40,18 @@ pub fn collect() -> Result<Inventory, InventoryError> {
         &registry,
         &std::env::var("PROCESSOR_ARCHITECTURE").unwrap_or_default(),
     )?;
-    let mut items = programs(&registry, &mut notes);
-    let pythons = pythons(&registry, &items, &mut notes);
+    let mut items = programs(&registry, &mut list);
+    let pythons = pythons(&registry, &items, &mut list);
     items.extend(pythons);
-    items.extend(store_apps(&mut notes)?);
-    for note in notes {
-        // standard error (`inventory` writes the report on standard output), or the log of the service
-        crate::log::note(format_args!("note: {note}"));
-    }
-    let mut items = super::sorted(items);
-    items.truncate(MAX_ITEMS);
+    signed_out(&SystemRegistry, &signed_in, &mut list);
+    items.extend(store_apps(&mut list));
+    let items = super::fit(items, &mut list, super::ITEMS_MAX, super::ITEMS_MAX_BYTES);
     Ok(Inventory {
         hostname: super::hostname(),
         os,
         dpkg: None,
         items,
+        unread: list,
     })
 }
 
@@ -135,7 +134,7 @@ fn arch(processor: &str) -> &'static str {
 }
 
 /// The hives of people signed in: `HKEY_USERS\S-1-5-21-…` (not the `_Classes` keys, not the service accounts).
-fn user_hives(registry: &dyn Registry, notes: &mut Vec<String>) -> Vec<String> {
+fn user_hives(registry: &dyn Registry, list: &mut Vec<Unread>) -> Vec<String> {
     match registry.subkeys("HKU") {
         Ok(keys) => {
             let mut sids: Vec<String> = keys
@@ -147,49 +146,129 @@ fn user_hives(registry: &dyn Registry, notes: &mut Vec<String>) -> Vec<String> {
             sids
         }
         Err(e) => {
-            notes.push(format!("the users signed in could not be listed: {e}"));
+            let why = format!("the users signed in could not be listed: {e}");
+            unread(list, "win", "HKU", why, Keep::Always);
             Vec::new()
         }
     }
 }
 
+/// The SID of a person: a local account or one of a domain (`S-1-5-21-…`), or one of Entra ID (`S-1-12-1-…`).
 fn is_user_sid(key: &str) -> bool {
-    key.strip_prefix("S-1-5-21-").is_some_and(|rest| {
-        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    ["S-1-5-21-", "S-1-12-1-"].iter().any(|prefix| {
+        key.strip_prefix(prefix).is_some_and(|rest| {
+            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        })
     })
 }
 
-/// The Uninstall entries of the machine and of the users signed in, each key name once (the machine first).
-fn programs(registry: &dyn Registry, notes: &mut Vec<String>) -> Vec<Item> {
-    let mut places = vec![
-        (format!(r"HKLM\SOFTWARE\{UNINSTALL}"), "machine"),
-        (format!(r"HKLM\SOFTWARE\WOW6432Node\{UNINSTALL}"), "machine"),
-    ];
-    for sid in user_hives(registry, notes) {
-        places.push((format!(r"HKU\{sid}\Software\{UNINSTALL}"), "user"));
+/// The people signed in, in the upper case of their SIDs.
+fn signed_in(registry: &dyn Registry, list: &mut Vec<Unread>) -> BTreeSet<String> {
+    user_hives(registry, list)
+        .iter()
+        .map(|s| s.to_ascii_uppercase())
+        .collect()
+}
+
+/// Notes who signed out while the registry was read: their hives were gone, so their programs may be missing.
+fn signed_out(registry: &dyn Registry, before: &BTreeSet<String>, list: &mut Vec<Unread>) {
+    let after = signed_in(registry, list);
+    for sid in before.difference(&after) {
+        let why = "a user signed out while the programs were read".to_owned();
+        unread(list, "win", &of_user(sid), why, Keep::ForNow);
     }
+}
+
+/// The list of one user, as [`Unread::source`]; the reason never names the user.
+fn of_user(sid: &str) -> String {
+    format!("user {}", sid.to_ascii_uppercase())
+}
+
+/// Where programs are registered.
+enum Place {
+    Machine(String),
+    User { sid: String, path: String },
+}
+
+impl Place {
+    /// The places under `HKLM\SOFTWARE` (64 and 32 bit) and in the hive of every user.
+    fn all(registry: &dyn Registry, below: &str, list: &mut Vec<Unread>) -> Vec<Self> {
+        let mut places = vec![
+            Self::Machine(format!(r"HKLM\SOFTWARE\{below}")),
+            Self::Machine(format!(r"HKLM\SOFTWARE\WOW6432Node\{below}")),
+        ];
+        for sid in user_hives(registry, list) {
+            let path = format!(r"HKU\{sid}\Software\{below}");
+            places.push(Self::User { sid, path });
+        }
+        places
+    }
+
+    fn path(&self) -> &str {
+        match self {
+            Self::Machine(path) | Self::User { path, .. } => path,
+        }
+    }
+
+    fn scope(&self) -> &'static str {
+        match self {
+            Self::Machine(_) => "machine",
+            Self::User { .. } => "user",
+        }
+    }
+
+    /// Notes that this place could not be read. The user is not named, not even by the SID.
+    fn unread(&self, what: &str, e: &str, list: &mut Vec<Unread>) {
+        match self {
+            Self::Machine(path) => {
+                let why = format!("the {what} of the machine could not be read: {e}");
+                unread(list, "win", path, why, Keep::Always);
+            }
+            Self::User { sid, .. } => {
+                let why = format!("the {what} of a user could not be read: {e}");
+                unread(list, "win", &of_user(sid), why, Keep::ForNow);
+            }
+        }
+    }
+
+    /// Whether this place has given as many entries as one user may have; notes it.
+    fn full(&self, entries: usize, list: &mut Vec<Unread>) -> bool {
+        let Self::User { sid, .. } = self else {
+            return false;
+        };
+        if entries < USER_ITEMS_MAX {
+            return false;
+        }
+        let why = format!("{USER_ITEMS_MAX} programs of a user: any others are left out");
+        unread(list, "win", &of_user(sid), why, Keep::No);
+        true
+    }
+}
+
+/// The Uninstall entries of the machine and of the users. The same key name with another version (another user, or
+/// 64 and 32 bit) is another entry; with the same version it counts once, the machine first.
+fn programs(registry: &dyn Registry, list: &mut Vec<Unread>) -> Vec<Item> {
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
-    for (place, scope) in places {
-        let keys = match registry.subkeys(&place) {
+    for place in Place::all(registry, UNINSTALL, list) {
+        let keys = match registry.subkeys(place.path()) {
             Ok(keys) => keys.unwrap_or_default(),
             Err(e) => {
-                // The user is not named, not even by the SID.
-                let whose = if scope == "user" {
-                    "of a user"
-                } else {
-                    "of the machine"
-                };
-                notes.push(format!("the programs {whose} could not be read: {e}"));
+                place.unread("programs", &e, list);
                 continue;
             }
         };
+        let mut entries = 0;
         for key in keys {
-            let path = format!(r"{place}\{key}");
-            let Some(item) = program(registry, &path, &key, scope) else {
+            if place.full(entries, list) {
+                break;
+            }
+            let path = format!(r"{}\{key}", place.path());
+            let Some(item) = program(registry, &path, &key, place.scope()) else {
                 continue;
             };
-            if seen.insert(item.id.clone()) {
+            entries += 1;
+            if seen.insert((item.id.clone(), item.version.clone())) {
                 items.push(item);
             }
         }
@@ -237,33 +316,25 @@ fn program(registry: &dyn Registry, path: &str, key: &str, scope: &'static str) 
 /// Python install manager installs them (the installer of python.org writes an Uninstall entry as well, "Python
 /// 3.14.10 (64-bit)"). Sent as `win` entries with the ID `Python\PythonCore\<tag>`, so opensecmon resolves them
 /// like the entries of the installer.
-fn pythons(registry: &dyn Registry, programs: &[Item], notes: &mut Vec<String>) -> Vec<Item> {
-    let mut places = vec![
-        (r"HKLM\SOFTWARE\Python".to_owned(), "machine"),
-        (r"HKLM\SOFTWARE\WOW6432Node\Python".to_owned(), "machine"),
-    ];
-    for sid in user_hives(registry, &mut Vec::new()) {
-        places.push((format!(r"HKU\{sid}\Software\Python"), "user"));
-    }
+fn pythons(registry: &dyn Registry, programs: &[Item], list: &mut Vec<Unread>) -> Vec<Item> {
     let installed: Vec<String> = programs.iter().map(|p| p.name.to_lowercase()).collect();
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
-    for (place, scope) in places {
-        let company = format!(r"{place}\PythonCore");
-        let tags = match registry.subkeys(&company) {
+    for place in Place::all(registry, r"Python\PythonCore", list) {
+        let company = place.path();
+        let tags = match registry.subkeys(company) {
             Ok(tags) => tags.unwrap_or_default(),
             Err(e) => {
-                let whose = if scope == "user" {
-                    "of a user"
-                } else {
-                    "of the machine"
-                };
-                notes.push(format!("the Pythons {whose} could not be read: {e}"));
+                place.unread("Pythons", &e, list);
                 continue;
             }
         };
-        let publisher = text(registry, &company, "DisplayName", 200);
+        let publisher = text(registry, company, "DisplayName", 200);
+        let mut entries = 0;
         for tag in tags {
+            if place.full(entries, list) {
+                break;
+            }
             let path = format!(r"{company}\{tag}");
             // a key without a version is left over from an uninstalled Python
             let version = text(registry, &path, "Version", 100);
@@ -278,7 +349,8 @@ fn pythons(registry: &dyn Registry, programs: &[Item], notes: &mut Vec<String>) 
                 continue;
             }
             let id = field(&format!(r"Python\PythonCore\{tag}"), 200);
-            if !seen.insert(id.clone()) {
+            entries += 1;
+            if !seen.insert((id.clone(), version.clone())) {
                 continue;
             }
             let mut name = text(registry, &path, "DisplayName", 200);
@@ -296,7 +368,7 @@ fn pythons(registry: &dyn Registry, programs: &[Item], notes: &mut Vec<String>) 
                     publisher.clone()
                 }),
                 winget_id: None,
-                scope: Some(scope),
+                scope: Some(place.scope()),
             });
         }
     }
@@ -309,19 +381,21 @@ fn pythons(registry: &dyn Registry, programs: &[Item], notes: &mut Vec<String>) 
 /// SID is written); a profile without the file (folder deleted) is left out silently.
 fn offline_users(
     live: &dyn Registry,
+    signed_in: &BTreeSet<String>,
     read_file: &dyn Fn(&str) -> std::io::Result<Vec<u8>>,
-    notes: &mut Vec<String>,
+    list: &mut Vec<Unread>,
 ) -> BTreeMap<String, Snapshot> {
-    let signed_in: BTreeSet<String> = user_hives(live, &mut Vec::new())
-        .iter()
-        .map(|s| s.to_ascii_uppercase())
-        .collect();
     let profiles = match live.subkeys(PROFILE_LIST) {
         Ok(keys) => keys.unwrap_or_default(),
         Err(e) => {
-            notes.push(format!("the user profiles could not be listed: {e}"));
+            let why = format!("the user profiles could not be listed: {e}");
+            unread(list, "win", "ProfileList", why, Keep::Always);
             return BTreeMap::new();
         }
+    };
+    let failed = |sid: &str, e: &dyn std::fmt::Display, list: &mut Vec<Unread>| {
+        let why = format!("the programs of a user not signed in could not be read: {e}");
+        unread(list, "win", &of_user(sid), why, Keep::ForNow);
     };
     let mut out = BTreeMap::new();
     for sid in profiles.into_iter().filter(|k| is_user_sid(k)) {
@@ -341,9 +415,7 @@ fn offline_users(
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                notes.push(format!(
-                    "the programs of a user not signed in could not be read: {e}"
-                ));
+                failed(&sid, &e, list);
                 continue;
             }
         };
@@ -351,9 +423,7 @@ fn offline_users(
             Ok(snapshot) => {
                 out.insert(sid, snapshot);
             }
-            Err(e) => notes.push(format!(
-                "the programs of a user not signed in could not be read: {e}"
-            )),
+            Err(e) => failed(&sid, &e, list),
         }
     }
     out
@@ -509,51 +579,65 @@ fn common_name(dn: &str) -> String {
     rest.split(',').next().unwrap_or_default().to_owned()
 }
 
-/// The store apps of all users, once per package family. Without administrator rights (trying the agent by hand)
+/// The store apps of all users, once per package family with the highest version (an older or a newer package may lie
+/// beside the one in use, in any order). If they cannot be read, that is noted. Without administrator rights (trying the agent by hand)
 /// only those of this user, with a note; the service runs as SYSTEM and sees all.
-fn store_apps(notes: &mut Vec<String>) -> Result<Vec<Item>, InventoryError> {
+fn store_apps(list: &mut Vec<Unread>) -> Vec<Item> {
+    let mut apps = BTreeMap::new();
+    if let Err(e) = read_store_apps(&mut apps, list) {
+        let why = format!("the store apps could not be read: {}", e.message());
+        unread(list, "appx", "appx", why, Keep::Always);
+    }
+    apps.into_values().map(|(_, item)| item).collect()
+}
+
+/// The store apps by their package family, with the version as a number to compare.
+type StoreApps = BTreeMap<String, ([u16; 4], Item)>;
+
+/// Keeps the app if its family is new or its version is higher.
+fn keep_highest(apps: &mut StoreApps, version: [u16; 4], item: Item) {
+    if apps.get(&item.id).is_none_or(|(known, _)| *known < version) {
+        apps.insert(item.id.clone(), (version, item));
+    }
+}
+
+fn read_store_apps(apps: &mut StoreApps, list: &mut Vec<Unread>) -> ::windows::core::Result<()> {
     use ::windows::Management::Deployment::PackageManager;
     use ::windows::core::HSTRING;
 
-    let err = |e: ::windows::core::Error| InventoryError::Read("the store apps", e.message());
-    let manager = PackageManager::new().map_err(err)?;
+    let manager = PackageManager::new()?;
     let packages = match manager.FindPackages() {
         Ok(packages) => packages,
         Err(e) if e.code().0 == ACCESS_DENIED => {
-            notes.push(
-                "without administrator rights only the store apps of this user are read".into(),
-            );
-            manager
-                .FindPackagesByUserSecurityId(&HSTRING::new())
-                .map_err(err)?
+            let why = "without administrator rights only the store apps of this user are read";
+            unread(list, "appx", "appx", why.into(), Keep::Always);
+            manager.FindPackagesByUserSecurityId(&HSTRING::new())?
         }
-        Err(e) => return Err(err(e)),
+        Err(e) => return Err(e),
     };
-    let mut seen = BTreeSet::new();
-    let mut items = Vec::new();
-    let it = packages.First().map_err(err)?;
-    while it.HasCurrent().map_err(err)? {
+    let it = packages.First()?;
+    while it.HasCurrent()? {
         if let Ok(package) = it.Current() {
             let wanted = !package.IsFramework().unwrap_or(true)
                 && !package.IsResourcePackage().unwrap_or(true);
             if let (true, Ok(id)) = (wanted, package.Id()) {
                 let family = id.FamilyName().map(|s| s.to_string()).unwrap_or_default();
                 let v = id.Version().unwrap_or_default();
-                let version = format!("{}.{}.{}.{}", v.Major, v.Minor, v.Build, v.Revision);
+                let version = [v.Major, v.Minor, v.Build, v.Revision];
                 let item = store_item(
                     &family,
                     &id.Name().map(|s| s.to_string()).unwrap_or_default(),
-                    &version,
+                    &version.map(|n| n.to_string()).join("."),
                     &id.Publisher().map(|s| s.to_string()).unwrap_or_default(),
                 );
-                if let Some(item) = item.filter(|i| seen.insert(i.id.clone())) {
-                    items.push(item);
+                if let Some(item) = item {
+                    keep_highest(apps, version, item);
                 }
             }
         }
-        it.MoveNext().map_err(err)?;
+        it.MoveNext()?;
     }
-    Ok(items)
+    Ok(())
 }
 
 /// The registry of this computer, read only (the 64-bit view, as the agent is a 64-bit program).
@@ -731,6 +815,11 @@ mod tests {
         assert!(!is_user_sid("S-1-5-18"));
         assert!(!is_user_sid(".DEFAULT"));
         assert!(!is_user_sid("S-1-5-21-"));
+        // accounts of Entra ID
+        assert!(is_user_sid("S-1-12-1-1111-2222-3333-4444"));
+        assert!(!is_user_sid("S-1-12-1-1111-2222-3333-4444_Classes"));
+        assert!(!is_user_sid("S-1-12-1-1111-2222-3333-4444.bak"));
+        assert!(!is_user_sid("S-1-12-2-1111"));
     }
 
     #[test]
@@ -774,7 +863,16 @@ mod tests {
                 ("DisplayVersion", Value::Number(2409)),
             ],
         )
-        // the same key name for the machine and a user: the machine wins
+        // the same key name for the machine and a user: the same version counts once (for the machine), another
+        // version is another entry
+        .key(
+            &format!(r"{MACHINE32}\Same"),
+            &[("DisplayName", t("Same")), ("DisplayVersion", t("3"))],
+        )
+        .key(
+            &format!(r"{ALICE}\Software\{UNINSTALL}\Same"),
+            &[("DisplayName", t("Same")), ("DisplayVersion", t("3"))],
+        )
         .key(
             &format!(r"{MACHINE32}\Shared"),
             &[("DisplayName", t("Shared")), ("DisplayVersion", t("2"))],
@@ -821,7 +919,9 @@ mod tests {
                     Some("machine")
                 ),
                 ("7-Zip", "7-Zip 24.09", "2409", None, Some("machine")),
+                ("Same", "Same", "3", None, Some("machine")),
                 ("Shared", "Shared", "2", None, Some("machine")),
+                ("Shared", "Shared", "1", None, Some("user")),
                 ("Zoom", "Zoom Workplace", "6.6.0", None, Some("user")),
             ]
         );
@@ -841,9 +941,65 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(notes.len(), 1);
         assert!(
-            notes[0].contains("of a user") && !notes[0].contains("S-1-5"),
+            notes[0].why.contains("of a user") && !notes[0].why.contains("S-1-5"),
             "{notes:?}"
         );
+        assert_eq!((notes[0].kind, notes[0].keep), ("win", Keep::ForNow));
+        // the Pythons of the same user are the same list
+        r.deny(&format!(r"{ALICE}\Software\Python\PythonCore"));
+        pythons(&r, &items, &mut notes);
+        assert_eq!(notes.len(), 1);
+        // of the machine: opensecmon keeps what it knows for as long as it takes
+        r.deny(MACHINE);
+        let mut notes = Vec::new();
+        assert!(programs(&r, &mut notes).is_empty());
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].keep, Keep::Always);
+    }
+
+    #[test]
+    fn a_user_cannot_fill_the_report() {
+        let mut r = windows_11();
+        for n in 0..USER_ITEMS_MAX + 5 {
+            for place in [MACHINE.to_owned(), format!(r"{ALICE}\Software\{UNINSTALL}")] {
+                r.key(
+                    &format!(r"{place}\App{n}"),
+                    &[
+                        ("DisplayName", t("App")),
+                        ("DisplayVersion", t(&place[..4])),
+                    ],
+                );
+            }
+        }
+        let mut notes = Vec::new();
+        let items = programs(&r, &mut notes);
+        assert_eq!(items.len(), 2 * USER_ITEMS_MAX + 5);
+        assert_eq!((notes.len(), notes[0].keep), (1, Keep::No));
+    }
+
+    #[test]
+    fn a_user_who_signs_out_meanwhile_is_noted() {
+        let mut r = windows_11();
+        r.key(&format!(r"{ALICE}\Software"), &[]);
+        let mut notes = Vec::new();
+        let before = signed_in(&r, &mut notes);
+        assert_eq!(before.len(), 1);
+        signed_out(&r, &before, &mut notes);
+        assert!(notes.is_empty(), "{notes:?}");
+        signed_out(&windows_11(), &before, &mut notes);
+        assert_eq!((notes.len(), notes[0].keep), (1, Keep::ForNow));
+        assert!(!notes[0].why.contains("S-1-5"));
+    }
+
+    #[test]
+    fn of_a_store_app_the_highest_version_counts() {
+        let mut apps = StoreApps::new();
+        for v in [[1, 9, 0, 0], [1, 10, 0, 0], [1, 2, 0, 0]] {
+            let version = v.map(|n: u16| n.to_string()).join(".");
+            keep_highest(&mut apps, v, store_item("A_1", "A", &version, "").unwrap());
+        }
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps["A_1"].1.version, "1.10.0.0");
     }
 
     #[test]
@@ -1004,14 +1160,16 @@ mod tests {
             }
         };
         let mut notes = Vec::new();
-        let offline = offline_users(&r, &read, &mut notes);
+        let signed_in = signed_in(&r, &mut notes);
+        let offline = offline_users(&r, &signed_in, &read, &mut notes);
         assert_eq!(offline.keys().collect::<Vec<_>>(), [BOB]);
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(
-            notes.iter().all(|n| n.contains("a user not signed in")
-                && !n.contains("S-1-5")
-                && !n.contains("dave")
-                && !n.contains("eve")),
+            notes.iter().all(|n| n.why.contains("a user not signed in")
+                && !n.why.contains("S-1-5")
+                && !n.why.contains("dave")
+                && !n.why.contains("eve")
+                && n.keep == Keep::ForNow),
             "{notes:?}"
         );
         let registry = WithOffline { live: &r, offline };
@@ -1022,11 +1180,12 @@ mod tests {
             .iter()
             .map(|i| (i.id.as_str(), i.name.as_str(), i.version.as_str(), i.scope))
             .collect();
-        // the same key name of two users once (the first SID)
+        // the same key name of two users with different versions
         assert_eq!(
             got,
             [
                 ("Zoom", "Zoom Workplace", "6.7.0", Some("user")),
+                ("Zoom", "Zoom Workplace", "6.6.0", Some("user")),
                 ("Notepad++", "Notepad++ (64-bit x64)", "8.9.9", Some("user")),
             ]
         );
@@ -1114,7 +1273,8 @@ mod tests {
         let mut ids = BTreeSet::new();
         for item in &inv.items {
             assert!(["win", "appx"].contains(&item.kind), "{item:?}");
-            assert!(ids.insert((item.kind, item.id.clone())), "twice: {item:?}");
+            let entry = (item.kind, item.id.clone(), item.version.clone());
+            assert!(ids.insert(entry), "twice: {item:?}");
         }
     }
 }
