@@ -341,7 +341,7 @@ Container geprüft: Download von der Seite des Rechners, Anmeldung als derselbe 
 ## Gesamtprüfung und Korrekturen (2026-12-29)
 
 Auf Auftrag des Nutzers das ganze Programm geprüft (Fehler, Fehlentscheidungen, Sicherheit), alle Punkte nach „go“
-umgesetzt, Version **0.1.3** (noch kein Paket, nicht signiert). Vollständige Liste im CHANGELOG; hier die Entscheidungen:
+umgesetzt, Version **0.1.3**. Vollständige Liste im CHANGELOG; hier die Entscheidungen:
 
 - **Nicht lesbare Listen halten die Meldung nicht mehr zurück** (ersetzt die Entscheidung aus Phase 2): Der Agent
   meldet den Rest und nennt den Typ in `incomplete` (opensecmon ab 0.3.9; ältere entfernen die Einträge, bis die Liste
@@ -361,7 +361,13 @@ umgesetzt, Version **0.1.3** (noch kein Paket, nicht signiert). Vollständige Li
 
 Geprüft: 80 Tests, dazu Proben mit nachgebautem Server und im Container (Debian 13 ohne Netz), jeweils mit altem Verhalten
 verglichen; Ende-zu-Ende gegen eine Wegwerf-Instanz von opensecmon. Windows: Code unter Linux gegen das Windows-Ziel mit
-clippy geprüft und die Tests ohne Systemaufrufe unter Linux ausgeführt; unter Windows selbst erst mit der CI nach dem Push.
+clippy geprüft; nach dem Push liefen clippy und alle Tests in der CI auch unter Windows durch (2026-12-29).
+
+**Linux-Paket 0.1.3-1** (2026-12-29, auf Auftrag, aus `945913f`, `dev/deb.sh`, SHA-256 `c8804740…`, in `dist/0.1.3/`, kein
+Release): in Containern mit systemd (Debian 13 und Ubuntu 24.04) gegen eine Wegwerf-Instanz geprüft: 0.1.2 angemeldet, Update auf
+0.1.3 startet den Dienst neu, Anmeldedateien unverändert, Rechte `700`/`600`, Verbindung in Ordnung, Anhalten in 0,1 s, Entfernen
+lässt die Anmeldung liegen, `purge` löscht sie, Neuinstallation startet den Dienst. Offen: Signatur durch den Nutzer und der
+Installer (baut und signiert der Nutzer am Windows-Rechner, `docs/windows.md` Abschnitt 6).
 
 **Offen für einen gemeinsamen Windows-Termin** (mit dem Installer 0.1.3): Update über 0.1.2, Dienst stoppen und starten,
 Meldung mit einem nicht angemeldeten Benutzer (3b), Abmelden während des Betriebs, Vergleich der Store-Apps.
