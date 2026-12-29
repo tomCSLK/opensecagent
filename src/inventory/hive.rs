@@ -4,8 +4,9 @@
 //!
 //! The file lies in the profile of a user and is read by the service running as SYSTEM, so it is data a user
 //! controls: every offset and length is checked, keys are found along a given path only (an index of lists, `ri`, is
-//! followed one level), each list is limited to [`MAX_ENTRIES`] and a [`Snapshot`] to a fixed amount of work, so a
-//! crafted file cannot loop or make the agent run long. Errors are values, never panics.
+//! followed one level), each list is limited to [`MAX_ENTRIES`] and a [`Snapshot`] to a fixed amount of work and of
+//! memory (many entries may name the same large text), so a crafted file cannot loop, make the agent run long or
+//! use up the memory. Errors are values, never panics.
 //!
 //! Not read: the transaction logs (`.LOG1`/`.LOG2`; a hive not written back cleanly is read as it is, perhaps a
 //! little behind), big data (`db`, values over 16 KB; not needed for names and versions), classes and security.
@@ -18,6 +19,12 @@ pub const MAX_FILE: u64 = 256 << 20;
 const MAX_ENTRIES: usize = 65_536;
 /// At most this many keys and values copied into one [`Snapshot`].
 const MAX_WORK: usize = 500_000;
+/// At most this many bytes of names and texts copied into one [`Snapshot`].
+const MAX_BYTES: usize = 8 << 20;
+/// A text is cut to this many bytes of the file; the fields of the report have at most 200 characters.
+const MAX_TEXT: usize = 4096;
+/// Names of keys have at most 255 characters; values with a longer name are none the inventory reads.
+const MAX_NAME: usize = 510;
 /// The base block in front of the hive bins.
 const BASE_BLOCK: usize = 4096;
 
@@ -31,6 +38,29 @@ pub enum HiveError {
     Damaged(&'static str),
     #[error("the hive has too many entries")]
     TooMany,
+    #[error("the hive has too much text")]
+    TooMuch,
+}
+
+/// What a [`Snapshot`] may still copy.
+struct Budget {
+    entries: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn entry(&mut self) -> Result<(), HiveError> {
+        self.entries = self.entries.checked_sub(1).ok_or(HiveError::TooMany)?;
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str) -> Result<(), HiveError> {
+        self.bytes = self
+            .bytes
+            .checked_sub(text.len())
+            .ok_or(HiveError::TooMuch)?;
+        Ok(())
+    }
 }
 
 /// A value as the inventory needs it: strings (`REG_SZ`, `REG_EXPAND_SZ`) and numbers (`REG_DWORD`, `REG_QWORD`).
@@ -79,9 +109,9 @@ impl Hive {
             return Ok(None);
         };
         Ok(Some(
-            self.children(key)?
+            self.subkey_offsets(key)?
                 .into_iter()
-                .map(|(name, _, _)| name)
+                .filter_map(|offset| self.key(offset).ok()?.name().ok())
                 .collect(),
         ))
     }
@@ -125,25 +155,25 @@ impl Hive {
         Ok(Some(key))
     }
 
-    /// The subkeys of a key with name, cell offset and node; damaged ones are left out.
-    fn children(&self, key: Key<'_>) -> Result<Vec<(String, u32, Key<'_>)>, HiveError> {
-        let mut out = Vec::new();
-        for offset in self.subkey_offsets(key)? {
-            if let Ok(child) = self.key(offset)
-                && let Ok(name) = child.name()
-            {
-                out.push((name, offset, child));
-            }
-        }
-        Ok(out)
-    }
-
     /// The string and number values of a key; damaged ones and other types are left out.
-    fn values_of(&self, key: Key<'_>, work: &mut usize) -> Result<Vec<(String, Data)>, HiveError> {
+    fn values_of(
+        &self,
+        key: Key<'_>,
+        budget: &mut Budget,
+    ) -> Result<Vec<(String, Data)>, HiveError> {
         let mut out = Vec::new();
+        // a list may name the same cell twice; it is copied once
+        let mut seen = BTreeSet::new();
         for offset in self.value_offsets(key)? {
-            spend(work)?;
+            budget.entry()?;
+            if !seen.insert(offset) {
+                continue;
+            }
             if let Ok((name, Some(data))) = self.value_at(offset) {
+                budget.text(&name)?;
+                if let Data::Text(text) = &data {
+                    budget.text(text)?;
+                }
                 out.push((name, data));
             }
         }
@@ -236,6 +266,9 @@ impl Hive {
         let name = cell
             .get(0x14..0x14 + name_len)
             .ok_or(HiveError::Damaged("a value name"))?;
+        if name_len > MAX_NAME {
+            return Err(HiveError::Damaged("a long value name"));
+        }
         let name = decode_name(name, compressed);
         // only the types read here; the others are not even looked up
         if !matches!(kind, 1 | 2 | 4 | 11) {
@@ -269,6 +302,7 @@ impl Key<'_> {
         let bytes = self
             .0
             .get(0x4C..0x4C + len)
+            .filter(|_| len <= MAX_NAME)
             .ok_or(HiveError::Damaged("a key name"))?;
         Ok(decode_name(bytes, compressed))
     }
@@ -281,11 +315,6 @@ fn entries(cell: &[u8], step: usize) -> Result<impl Iterator<Item = usize>, Hive
         return Err(HiveError::Damaged("a list longer than its cell"));
     }
     Ok((0..count).map(move |i| 4 + i * step))
-}
-
-fn spend(work: &mut usize) -> Result<(), HiveError> {
-    *work = work.checked_sub(1).ok_or(HiveError::TooMany)?;
-    Ok(())
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Result<u16, HiveError> {
@@ -328,7 +357,7 @@ fn utf16(bytes: &[u8]) -> String {
 fn decode(kind: u32, data: &[u8]) -> Option<Data> {
     match kind {
         // REG_SZ, REG_EXPAND_SZ (not expanded, as `windows-registry` reads them)
-        1 | 2 => Some(Data::Text(utf16(data))),
+        1 | 2 => Some(Data::Text(utf16(&data[..data.len().min(MAX_TEXT)]))),
         // REG_DWORD
         4 => Some(Data::Number(
             u32::from_le_bytes(data.get(..4)?.try_into().ok()?).into(),
@@ -372,22 +401,34 @@ struct Copied {
 impl Snapshot {
     /// Copies the places that exist. A damaged subkey is left out, a damaged place is an error.
     pub fn take(hive: &Hive, places: &[&str]) -> Result<Self, HiveError> {
-        let mut work = MAX_WORK;
+        let mut budget = Budget {
+            entries: MAX_WORK,
+            bytes: MAX_BYTES,
+        };
         let mut keys = BTreeMap::new();
         for place in places {
             let Some(key) = hive.find(place)? else {
                 continue;
             };
-            let children = hive.children(key)?;
             // a list may name the same cell twice; it is copied once
             let mut seen = BTreeSet::new();
             let mut names = Vec::new();
-            for (name, offset, child) in children {
-                spend(&mut work)?;
+            for offset in hive.subkey_offsets(key)? {
+                budget.entry()?;
                 if !seen.insert(offset) {
                     continue;
                 }
-                match hive.values_of(child, &mut work) {
+                let Ok(child) = hive.key(offset) else {
+                    continue;
+                };
+                let Ok(name) = child.name() else {
+                    continue;
+                };
+                // kept twice: as the name and in the path (with that of the place)
+                budget.text(&name)?;
+                budget.text(&name)?;
+                budget.text(place)?;
+                match hive.values_of(child, &mut budget) {
                     Ok(values) => {
                         let copied = Copied {
                             subkeys: Vec::new(),
@@ -395,13 +436,13 @@ impl Snapshot {
                         };
                         keys.insert(fold(&format!(r"{place}\{name}")), copied);
                     }
-                    Err(HiveError::TooMany) => return Err(HiveError::TooMany),
+                    Err(e @ (HiveError::TooMany | HiveError::TooMuch)) => return Err(e),
                     // a damaged entry is left out
                     Err(_) => {}
                 }
                 names.push(name);
             }
-            let values = hive.values_of(key, &mut work)?;
+            let values = hive.values_of(key, &mut budget)?;
             keys.insert(
                 fold(place),
                 Copied {
@@ -847,6 +888,60 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(snap.subkeys("Uninstall").unwrap().len(), 1);
         assert_eq!(snap.value(r"Uninstall\Same", "V63"), text("x"));
+    }
+
+    #[test]
+    fn a_small_file_cannot_fill_the_memory() {
+        // many values, each pointing at the same large text
+        let mut b = Builder::new();
+        let large = b.cell(&sz(&"x".repeat(1_000_000)));
+        let values: Vec<u32> = (0..20_000u32)
+            .map(|i| {
+                let mut vk = b"vk".to_vec();
+                vk.extend(2u16.to_le_bytes());
+                vk.extend(2_000_000u32.to_le_bytes());
+                vk.extend(large.to_le_bytes());
+                vk.extend(SZ.to_le_bytes());
+                vk.extend(1u16.to_le_bytes());
+                vk.extend([0, 0, b'V', b'0' + (i % 10) as u8]);
+                b.cell(&vk)
+            })
+            .collect();
+        let few = b.key_with("Few", true, None, 0, &values[..100]);
+        let many = b.key_with("Many", true, None, 0, &values);
+        let list = b.list(b"li", &[few, many]);
+        let root = b.key_with("ROOT", true, Some(list), 2, &[]);
+        let hive = Hive::parse(b.finish(root)).unwrap();
+        // a text is cut to what the report could need
+        let snap = Snapshot::take(&hive, &["Few"]).unwrap();
+        assert_eq!(
+            snap.value("Few", "V7"),
+            text(&"x".repeat(MAX_TEXT / 2)),
+            "cut"
+        );
+        assert_eq!(
+            Snapshot::take(&hive, &["Many"]).unwrap_err(),
+            HiveError::TooMuch
+        );
+        // one value named again and again is copied once
+        let mut b = Builder::new();
+        let value = b.value("V", SZ, &sz(&"x".repeat(1000)), true);
+        let root = b.key_with("ROOT", true, None, 0, &vec![value; 60_000]);
+        let hive = Hive::parse(b.finish(root)).unwrap();
+        let snap = Snapshot::take(&hive, &[""]).unwrap();
+        assert_eq!(snap.value("", "V"), text(&"x".repeat(1000)));
+    }
+
+    #[test]
+    fn long_names_are_refused() {
+        let mut b = Builder::new();
+        let long = b.key_with(&"k".repeat(511), true, None, 0, &[]);
+        let short = b.key_with(&"k".repeat(255), true, None, 0, &[]);
+        let list = b.list(b"li", &[long, short]);
+        let root = b.key_with("ROOT", true, Some(list), 2, &[]);
+        let hive = Hive::parse(b.finish(root)).unwrap();
+        let snap = Snapshot::take(&hive, &[""]).unwrap();
+        assert_eq!(snap.subkeys(""), Some(vec!["k".repeat(255)]));
     }
 
     #[test]
