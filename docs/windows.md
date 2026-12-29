@@ -9,10 +9,100 @@ Windows (CI-Job `windows-2025`, clippy und `cargo test` grün). Das Inventar lie
 Rechners und aller Benutzer, auch nicht angemeldeter (3a, 3b), PEP-514-Pythons und Store-Apps; das Programm läuft als
 Windows-Dienst (3c) und entfernt bei der Anmeldung das alte PowerShell-Skript (3d). Der signierte Installer (3e)
 richtet den Dienst ein, öffnet den Anmeldedialog und legt „Bei opensecmon anmelden“ ins Startmenü; er ist auf dem
-eigenen Windows-Rechner installiert und angemeldet (2026-11-10). Offen: ein Installer 0.1.3 und
-damit am eigenen Rechner die Probe von 3b und der Korrekturen aus der Gesamtprüfung (Liste in `PLAN.md`, „Gesamtprüfung“;
-alles in einem Termin). Vorlage für das
-Inventar war das PowerShell-Skript aus opensecmon (`contrib/opensecmon-agent.ps1`).
+eigenen Windows-Rechner installiert und angemeldet (2026-11-10, Version 0.1.2). Offen: der Installer 0.1.3 und damit
+am eigenen Rechner die Probe von 3b und der Korrekturen aus der Gesamtprüfung, alles in einem Termin: **Abschnitt 0**.
+Vorlage für das Inventar war das PowerShell-Skript aus opensecmon (`contrib/opensecmon-agent.ps1`).
+
+## 0. Ein Termin: Installer 0.1.3 bauen, testen, signieren
+
+Für den Rechner, auf dem schon 0.1.2 gebaut und installiert wurde; auf einem neuen zuerst Abschnitte 1 und 2. WSL,
+cargo-deny und `CLAUDE.local.md` sind dafür nicht nötig. Schritte 1 bis 3 in einem **normalen** PowerShell-Fenster (das
+Zertifikat hängt am angemeldeten Konto), Schritte 4 und 5 in einem Fenster **als Administrator**.
+
+**1. Stand holen** (im Ordner `opensecagent`):
+
+```powershell
+git status --short                               # muss leer sein; sonst erst ansehen, nichts verwerfen
+git pull --ff-only
+Select-String '^version' Cargo.toml              # version = "0.1.3"
+rustup update stable                             # die CI prüft mit der aktuellen stabilen Fassung
+```
+
+**2. Zertifikat bereitstellen:** SimplySign Desktop verbinden (Code aus der SimplySign-App), dann
+
+```powershell
+Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Format-List Subject, Thumbprint, NotAfter
+```
+
+Leer heißt: SimplySign ist nicht verbunden.
+
+**3. Bauen und mit Authenticode signieren:**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File dev\build-installer.ps1 -CertSha1 <Thumbprint>
+```
+
+Am Ende müssen `Installer: …\target\installer\opensecagent-0.1.3-x64-setup.exe`, `SHA-256: …` und `Signed: …` stehen; die
+**SHA-256 notieren** (Schritt 6). Steht dort `Unsigned`, fehlte `-CertSha1`. Bricht der Bau mit „Eine
+Anwendungssteuerungsrichtlinie hat diese Datei blockiert“ (Fehler 4551) ab: Smart App Control, den genannten Ordner unter
+`target\release\build\` löschen und das Skript noch einmal starten (Abschnitt 4). Scheitert nur das Signieren, die
+Verbindung von SimplySign und das Internet (Zeitstempel) prüfen und das Skript noch einmal starten.
+
+**4. Installieren und prüfen.** Den Installer starten (Update über 0.1.2; der Rechner bleibt angemeldet, es kommt **kein**
+Anmeldedialog). Meldet Setup eine Datei in Benutzung, kurz warten und „Wiederholen“: 0.1.2 beendet erst das laufende
+Einlesen. Danach in PowerShell **als Administrator** (der Installer trägt das Programm nicht in den `PATH` ein, daher der
+volle Pfad):
+
+```powershell
+$a = "$env:ProgramFiles\opensecagent\opensecagent.exe"
+$log = "$env:ProgramData\opensecagent\opensecagent.log"
+& $a --version                                   # opensecagent 0.1.3
+Get-Service opensecagent                         # Running
+& $a report                                      # "Inventory sent" oder "Inventory unchanged"; bittet opensecmon zu
+                                                 # warten, nach 5 Minuten noch einmal
+& $a status                                      # "Connection: working", keine Zeile "Incomplete:" oder "Last error:"
+Measure-Command { Stop-Service opensecagent } | Select-Object TotalSeconds   # wenige Sekunden
+Start-Service opensecagent
+Get-Content $log -Tail 10                        # "stopped", dann "opensecagent 0.1.3 started" (Zeiten in UTC)
+```
+
+Das Inventar ansehen und die Store-Apps mit Windows vergleichen (sendet nichts; Umlaute können in PowerShell 5.1 falsch
+aussehen, das betrifft nur diese Anzeige):
+
+```powershell
+$i = & $a inventory | Out-String | ConvertFrom-Json
+$i.items | Group-Object type, scope -NoElement   # Anzahlen etwa wie mit 0.1.2 (Seite des Rechners in opensecmon)
+$store = Get-AppxPackage -AllUsers | Where-Object { -not $_.IsFramework -and -not $_.IsResourcePackage } |
+    Select-Object -ExpandProperty PackageFamilyName | Sort-Object -Unique
+$own = $i.items | Where-Object { $_.type -eq 'appx' } | Select-Object -ExpandProperty id
+Compare-Object $store $own                       # leer = gleich
+```
+
+**5. Abgemeldeter Benutzer (3b)**, ein zweites Konto ist nicht nötig: Netzteil anschließen, Energiesparen aus, dann von
+Windows **abmelden** (nicht sperren, nicht herunterfahren) und mindestens 20 Minuten warten; der Dienst läuft weiter und
+muss die eigenen Programme jetzt aus der Datei `NTUSER.DAT` lesen. Wieder anmelden, PowerShell als Administrator:
+
+```powershell
+Get-Content "$env:ProgramData\opensecagent\opensecagent.log" -Tail 10
+& "$env:ProgramFiles\opensecagent\opensecagent.exe" status
+```
+
+Gut ist: in der abgemeldeten Zeit (UTC) steht `inventory unchanged (sent its hash)` oder `inventory sent`, danach keine
+Zeile `note: …` zu Programmen eines Benutzers, und auf der Seite des Rechners in opensecmon stehen die nur für dieses Konto
+installierten Programme noch. Sonst die letzten 30 Zeilen des Logs aufheben (es enthält kein Token).
+
+**6. Auf den Linux-Laptop bringen und dort signieren** (Abschnitt 6, Schritt 2), erst wenn 4 und 5 in Ordnung sind:
+
+```bash
+cd dist/0.1.3                                    # im Ordner opensecagent; die setup.exe hierher kopieren
+sha256sum opensecagent-0.1.3-x64-setup.exe       # gleich wie in Schritt 3
+ssh-keygen -Y sign -f <Schlüssel> -n opensecagent opensecagent-0.1.3-x64-setup.exe
+ssh-keygen -Y verify -f ../../keys/allowed_signers -I opensecagent -n opensecagent \
+  -s opensecagent-0.1.3-x64-setup.exe.sig < opensecagent-0.1.3-x64-setup.exe      # Good "opensecagent" signature
+```
+
+**Wenn etwas nicht klappt:** Den Installer 0.1.2 darüber installieren (auf der Seite des Rechners in opensecmon zum
+Herunterladen); die Anmeldung bleibt erhalten. Nicht deinstallieren, das löscht die Anmeldung.
 
 ## 1. Was auf dem Windows-Rechner installiert sein muss
 
@@ -36,14 +126,15 @@ Windows-Sandbox), in der noch nichts von opensecagent und kein Rust installiert 
 
 ## 2. Repos holen
 
-opensecagent verweist in `CLAUDE.md` und `PLAN.md` auf opensecmon unter `../SecurityDashboad/` (so heißt der Ordner
-auf dem Linux-Laptop). Damit die Verweise stimmen, beide Repos nebeneinander holen und opensecmon in diesen Ordner:
+opensecagent verweist in `CLAUDE.md` und `PLAN.md` auf opensecmon unter `../opensecmon/`. Damit die Verweise stimmen,
+beide Repos nebeneinander holen (bis 2026-11 hieß der Ordner `SecurityDashboad`; ein vorhandener Klon darf so bleiben oder
+umbenannt werden, zum Bauen wird er nicht gebraucht):
 
 ```powershell
 gh auth login                      # Konto tomCSLK; beide Repos sind öffentlich, zum Pushen braucht es die Anmeldung
 mkdir $env:USERPROFILE\Projekte; cd $env:USERPROFILE\Projekte
 gh repo clone tomCSLK/opensecagent
-gh repo clone tomCSLK/opensecmon SecurityDashboad
+gh repo clone tomCSLK/opensecmon
 cd opensecagent
 git config user.name tomCSLK
 git config user.email m.tomcs@gmail.com
@@ -55,7 +146,7 @@ Shell-Skripte in `dev/` laufen danach wieder unter Linux.
 Aus opensecmon wird unter Windows nur gelesen (`docs/agent-api.md`, `contrib/opensecmon-agent.ps1`, `src/agent.rs`,
 `src/inventory/windows.rs`, `src/inventory/items.rs`). Braucht die Schnittstelle etwas Neues, wird es zuerst dort
 festgelegt (Regel in `CLAUDE.md`); das geht auch vom Windows-Rechner, dann gelten die Regeln von
-`../SecurityDashboad/CLAUDE.md` (die Tests von opensecmon laufen nur unter Linux, also in WSL oder auf dem Laptop).
+`../opensecmon/CLAUDE.md` (die Tests von opensecmon laufen nur unter Linux, also in WSL oder auf dem Laptop).
 
 ## 3. Dateien, die nicht im Repo sind
 
@@ -96,12 +187,14 @@ ein eigener Klon in WSL) oder wartet auf die CI.
 
 ## 5. Ausprobieren
 
-**Ohne Administrator und ohne Netz:** `cargo run -- --dir $env:TEMP\osa inventory` zeigt, was gemeldet würde. Programme anderer Benutzer und Store-Apps aller Benutzer brauchen Administrator- bzw.
-SYSTEM-Rechte; als SYSTEM testen z. B. mit `psexec -s` (Sysinternals) oder über den Dienst.
+**Ohne Administrator und ohne Netz:** `cargo run -- --dir $env:TEMP\osa inventory` zeigt, was
+gemeldet würde. Programme anderer Benutzer und Store-Apps aller Benutzer brauchen Administrator- bzw. SYSTEM-Rechte; was
+deshalb fehlt, steht als `note: …` dabei. Als SYSTEM testen z. B. mit `psexec -s` (Sysinternals) oder über den Dienst.
 
 **Gegen opensecmon nur mit einer Wegwerf-Instanz, nie gegen ein produktives opensecmon.** Am einfachsten in WSL mit
 dem Programm aus dem Release (statisch gebaut, läuft in jeder Linux-Umgebung; das Paket enthält auch opensecagent
-0.1.2 mit Signatur, damit zeigt die Seite des Rechners einen Anmeldecode):
+0.1.2 mit Signatur, damit zeigt die Seite des Rechners einen Anmeldecode). Das Release 0.3.5 kennt `incomplete` noch nicht
+(erst ab 0.3.9): unvollständige Listen lassen sich damit nicht prüfen:
 
 ```bash
 # in WSL (Ubuntu), in einem eigenen Ordner
@@ -183,7 +276,8 @@ Ablauf (entschieden 2026-11-07, `PLAN.md` „Entschieden“ Punkte 6 und 8):
      das Skript noch einmal starten.
 2. Die fertige `setup.exe` auf den Linux-Laptop holen (z. B. als Anhang eines Entwurfs-Releases, über das NAS oder
    einen USB-Stick) und dort vom Nutzer mit dem Herausgeber-Schlüssel signieren:
-   `ssh-keygen -Y sign -f <Schlüssel> -n opensecagent opensecagent-<version>-x64-setup.exe` (ergibt `.sig`).
+   `ssh-keygen -Y sign -f <Schlüssel> -n opensecagent opensecagent-<version>-x64-setup.exe` (ergibt `.sig`). Vorher die
+   SHA-256 mit der Ausgabe des Skripts vergleichen; genaue Befehle in Abschnitt 0, Schritt 6.
 3. Auf dem Laptop in opensecmon `dev/agent-packages.sh <Ordner>` (prüft Namen und Signatur gegen
    `keys/allowed_signers`), dann das opensecmon-Paket bauen. Ein neuer Agent kommt so mit dem nächsten
    opensecmon-Paket zu den Anwendern.

@@ -9,7 +9,7 @@ CHANGELOG und Release-Notes auf **Englisch**.
 ## Zweck
 
 Kleines Programm für Windows- und Linux-Desktops, das die installierte Software an opensecmon
-(`../SecurityDashboad/`) meldet. Es löst die Skripte `contrib/opensecmon-agent.sh` und `contrib/opensecmon-agent.ps1`
+(`../opensecmon/`) meldet. Es löst die Skripte `contrib/opensecmon-agent.sh` und `contrib/opensecmon-agent.ps1`
 von opensecmon ab. **Maßgeblich ist `PLAN.md`**; die Schnittstelle legt opensecmon in `docs/agent-api.md` fest.
 
 **Stand (2026-12-29):** Phase 0 erledigt (Repo, Lizenz, README, CHANGELOG, CI, Plan). **Phase 1 Grundgerüst
@@ -23,7 +23,7 @@ Test-Pakete 0.1.0-1, 0.1.0-2 (nicht lesbare Benutzer-Flatpaks halten die Meldung
 nur auf Knopfdruck mit Paketen aus opensecmon und eigener Signatur; Einzelheiten und Restfragen in `PLAN.md`.
 opensecmon ist vorbereitet (Schritt 7 dort, 2026-11-07, Commit `e259827`): Anmeldecode `osa1_…`, Paketkatalog,
 Updates auf Knopfdruck, Download der Pakete, 15-Minuten-Takt; was der Agent dafür senden muss, steht in `PLAN.md`
-(Abschnitt „Nötige Änderungen in opensecmon“) und in `../SecurityDashboad/docs/agent-api.md`.
+(Abschnitt „Nötige Änderungen in opensecmon“) und in `../opensecmon/docs/agent-api.md`.
 
 ## Arbeitsregeln
 
@@ -40,7 +40,7 @@ Updates auf Knopfdruck, Download der Pakete, 15-Minuten-Takt; was der Agent daf�
 - Neue Abhängigkeiten nur mit Begründung im Commit; Lizenz muss zu AGPL-3.0 passen (MIT, Apache-2.0, BSD, ISC,
   Zlib, MPL-2.0); keine unmaintained Crates.
 - Braucht der Agent etwas Neues an der Schnittstelle, wird es zuerst in opensecmon (`docs/agent-api.md` und Code)
-  festgelegt; dort gelten die Regeln von `../SecurityDashboad/CLAUDE.md`.
+  festgelegt; dort gelten die Regeln von `../opensecmon/CLAUDE.md`.
 - Installationen auf Servern und Testrechnern macht der Nutzer (Einzelheiten in `CLAUDE.local.md`).
 - Pakete (`.deb`, Installer) nur auf Auftrag; eigene Versionssprünge nur an der dritten Stelle (0.1.2 → 0.1.3).
   Releases nur auf ausdrückliche Ansage.
@@ -55,7 +55,7 @@ Updates auf Knopfdruck, Download der Pakete, 15-Minuten-Takt; was der Agent daf�
   `src/http.rs` (HTTPS: Fingerabdruck oder Zertifikatsspeicher des Systems), `src/code.rs` (Anmeldecode),
   `src/store.rs` (Dateien des Agenten), `src/inventory/` (`mod.rs` Formate, `linux.rs` os-release, Kernel,
   Neustart, Pro, dpkg, `snap.rs`, `flatpak.rs` aus den Installationsordnern, `windows.rs` Windows-Version,
-  Uninstall-Einträge, PEP-514-Pythons, Store-Apps), `src/service.rs` (Dienst `run`), `src/log.rs` (Zeilen des
+  Uninstall-Einträge, PEP-514-Pythons, Store-Apps, `hive.rs` Leser für `NTUSER.DAT` nicht angemeldeter Benutzer), `src/service.rs` (Dienst `run`), `src/log.rs` (Zeilen des
   Dienstes: stdout bzw. unter Windows `opensecagent.log`), `src/winsvc/` (Windows-Dienst, `service-install`/
   `service-uninstall`, `folder.rs` Zugriffsliste des Ordners), `src/windialog.rs` (Anmeldedialog Windows,
   Aufgabendialoge), `src/texts.rs` (Texte beider Dialoge), `src/legacy_windows.rs` (altes Skript unter Windows),
@@ -71,10 +71,9 @@ Updates auf Knopfdruck, Download der Pakete, 15-Minuten-Takt; was der Agent daf�
   `systemd-sysv`, `dbus`, Init `/sbin/init`), `podman run -d --systemd=always --cap-add DAC_READ_SEARCH` (ohne die
   Fähigkeit fehlen dem Dienst im rootless Container die Benutzer-Flatpaks), `/usr/sbin/policy-rc.d` vor der
   Installation löschen (sonst startet apt keine Dienste). polkitd läuft im rootless Container nicht.
-- **Flatpaks der Benutzer:** Ist ein Flatpak-Ordner eines Benutzers nicht lesbar, scheitert das Inventar (die
-  Meldung wartet); auf Netzlaufwerken wird er nur genannt und ausgelassen. `inventory` ohne root scheitert daher auf
-  Rechnern mit weiteren Benutzern; zum Ausprobieren `--dir` und einen Rechner mit nur dem eigenen Home-Ordner nutzen
-  oder `sudo`.
+- **Nicht lesbare Listen** (Snaps, Flatpaks oder Programme eines Benutzers, Store-Apps) halten die Meldung nicht auf: Der
+  Agent nennt den Typ in `incomplete`, `status` zeigt „Incomplete:“, `inventory` nennt den Grund auf der Fehlerausgabe
+  (ohne root bzw. Administrator normal). Regeln dazu in `PLAN.md`, „Gesamtprüfung und Korrekturen“.
 - **Dialog ausprobieren:** `enroll --for-dialog` liefert die JSON-Zeile, die der Dialog liest (mit `--dir` ohne
   root). Der Dialog selbst ruft immer `pkexec` ohne `--dir` auf, also nur mit dem Paket sinnvoll.
 - **Ausprobieren ohne root:** `opensecagent --dir <Ordner> …` (oder `OPENSECAGENT_DIR`); `inventory` zeigt die

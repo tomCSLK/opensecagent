@@ -7,7 +7,7 @@ Stand: 2026-11-08. Sprache: Deutsch. Umsetzung nur nach „go“ des Nutzers, Sc
 Ein kleines Programm für Desktop-Rechner (Windows, Linux wie Zorin oder Mint), das die installierte Software an
 opensecmon meldet und die Assets dort aktuell hält, nur im lokalen Netz. Es löst die beiden Skripte ab, die opensecmon
 bis dahin mitliefert (`contrib/opensecmon-agent.sh`, `contrib/opensecmon-agent.ps1`). Herkunft: Vorhaben
-„Desktop-Agent“ in `../SecurityDashboad/PLAN.md`, Schritt 6.
+„Desktop-Agent“ in `../opensecmon/PLAN.md`, Schritt 6.
 
 ## Entschieden
 
@@ -140,7 +140,7 @@ Fehlern `agent.update_error`.
 
 Ursprüngliche Liste:
 
-Erst in `docs/agent-api.md` festlegen, dann umsetzen (Eintrag in `../SecurityDashboad/PLAN.md`):
+Erst in `docs/agent-api.md` festlegen, dann umsetzen (Eintrag in `../opensecmon/PLAN.md`):
 - Anmeldecode Form A (`osa1_…`, Adresse, Fingerabdruck, Einmalcode, Prüfsumme; Punkt 10), Knopf „Code
   kopieren“; Seite „Rechner hinzufügen“ mit
   Installer-Download und Code.
@@ -367,9 +367,9 @@ clippy geprüft; nach dem Push liefen clippy und alle Tests in der CI auch unter
 Release): in Containern mit systemd (Debian 13 und Ubuntu 24.04) gegen eine Wegwerf-Instanz geprüft: 0.1.2 angemeldet, Update auf
 0.1.3 startet den Dienst neu, Anmeldedateien unverändert, Rechte `700`/`600`, Verbindung in Ordnung, Anhalten in 0,1 s, Entfernen
 lässt die Anmeldung liegen, `purge` löscht sie, Neuinstallation startet den Dienst. Offen: Signatur durch den Nutzer und der
-Installer (baut und signiert der Nutzer am Windows-Rechner, `docs/windows.md` Abschnitt 6).
+Installer (baut und signiert der Nutzer am Windows-Rechner, Schritt für Schritt in `docs/windows.md` Abschnitt 0).
 
-**Offen für einen gemeinsamen Windows-Termin** (mit dem Installer 0.1.3): Update über 0.1.2, Dienst stoppen und starten,
+**Offen für einen gemeinsamen Windows-Termin** (mit dem Installer 0.1.3, Anleitung `docs/windows.md` Abschnitt 0): Update über 0.1.2, Dienst stoppen und starten,
 Meldung mit einem nicht angemeldeten Benutzer (3b), Abmelden während des Betriebs, Vergleich der Store-Apps.
 
 ## Phase 3: Windows (Plan, Umsetzung nach „go“)
