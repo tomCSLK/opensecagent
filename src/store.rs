@@ -14,12 +14,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::code;
 
 const ENROLLMENT: &str = "enrollment.json";
 const TOKEN: &str = "token";
 const STATE: &str = "state.json";
+/// Written and removed again by [`Store::check_writable`].
+const CHECK: &str = "check";
 /// Larger files are not ours (the token has 48 characters, the others a few hundred bytes).
 const FILE_MAX: u64 = 64 * 1024;
 
@@ -75,6 +78,14 @@ impl Token {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    /// Names the token without telling it (the start of its SHA-256), for [`State::token_id`].
+    pub fn id(&self) -> String {
+        Sha256::digest(self.0.as_bytes())[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
 }
 
 impl std::fmt::Debug for Token {
@@ -86,6 +97,10 @@ impl std::fmt::Debug for Token {
 /// What the agent remembers between runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
+    /// The token this state belongs to ([`Token::id`]). The service and a command may run at the same time: what one
+    /// of them writes about the token before a new enrollment must not count for the new one.
+    #[serde(default)]
+    pub token_id: Option<String>,
     /// SHA-256 (hex) of the last full report opensecmon accepted; with it an unchanged list goes as the short form.
     pub last_hash: Option<String>,
     /// When opensecmon last accepted a report (seconds since 1970).
@@ -168,13 +183,27 @@ impl Store {
             .ok_or_else(|| invalid(TOKEN, "not a token of opensecmon"))
     }
 
-    /// The state; a missing or unreadable file counts as a fresh start (the next report is then a full one).
+    /// The state; a missing or unreadable file, or the state of an earlier token, counts as a fresh start (the next
+    /// report is then a full one).
     pub fn state(&self) -> State {
-        self.read(STATE)
+        let state: State = self
+            .read(STATE)
             .ok()
             .flatten()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        match (&state.token_id, self.token()) {
+            (Some(id), Ok(Some(token))) if *id != token.id() => State::default(),
+            _ => state,
+        }
+    }
+
+    /// Whether an enrollment could be saved: sets up the folder and writes a file for a try. Asked before the code is
+    /// sent, because opensecmon takes a code only once and then refuses the token the computer had before.
+    pub fn check_writable(&self) -> io::Result<()> {
+        self.secure()?;
+        self.write(CHECK, &[b'\n'; 1024])?;
+        fs::remove_file(self.dir.join(CHECK))
     }
 
     /// Keeps a new enrollment: token first, then the enrollment, then a fresh state.
@@ -182,7 +211,10 @@ impl Store {
         self.secure()?;
         self.write(TOKEN, format!("{}\n", token.expose()).as_bytes())?;
         self.write(ENROLLMENT, &to_json(enrollment))?;
-        self.save_state(&State::default())
+        self.save_state(&State {
+            token_id: Some(token.id()),
+            ..State::default()
+        })
     }
 
     pub fn save_state(&self, state: &State) -> io::Result<()> {
@@ -190,7 +222,8 @@ impl Store {
         self.write(STATE, &to_json(state))
     }
 
-    /// Removes the agent's files (not the folder, it may be one the user named); whether there were any.
+    /// Removes the agent's files (not the folder, it may be one the user named) and what a crash may have left of
+    /// writing them; whether there were any.
     pub fn forget(&self) -> io::Result<bool> {
         let mut any = false;
         for name in [TOKEN, ENROLLMENT, STATE] {
@@ -198,6 +231,18 @@ impl Store {
                 Ok(()) => any = true,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
+            }
+        }
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let file = entry.file_name();
+            let left_over = file.to_str().is_some_and(|f| {
+                f.ends_with(".new")
+                    && [TOKEN, ENROLLMENT, STATE, CHECK]
+                        .iter()
+                        .any(|name| f.starts_with(&format!(".{name}.")))
+            });
+            if left_over {
+                fs::remove_file(entry.path())?;
             }
         }
         Ok(any)
@@ -234,10 +279,11 @@ impl Store {
         builder.create(&self.dir)
     }
 
-    /// Writes a file readable only by the owner, through a temporary file and a rename.
+    /// Writes a file readable only by the owner, through a temporary file (one per process, as the service and a
+    /// command may write at the same time) and a rename.
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         let path = self.dir.join(name);
-        let temp = self.dir.join(format!(".{name}.new"));
+        let temp = self.dir.join(format!(".{name}.{}.new", std::process::id()));
         let _ = fs::remove_file(&temp);
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -300,8 +346,7 @@ mod tests {
             last_hash: Some("ab".repeat(32)),
             last_report: Some(5),
             next_report_s: Some(900),
-            revoked: false,
-            last_error: None,
+            ..State::default()
         };
         store.save_state(&state).unwrap();
         assert_eq!(store.state(), state);
@@ -310,6 +355,50 @@ mod tests {
         assert!(!store.forget().unwrap());
         assert_eq!(store.enrollment().unwrap(), None);
         assert!(store.dir().is_dir(), "the folder stays");
+    }
+
+    #[test]
+    fn the_state_of_an_earlier_token_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let old = Token::new(TOKEN_TEXT).unwrap();
+        store.save_enrollment(&enrollment(), &old).unwrap();
+        let revoked = State {
+            token_id: Some(old.id()),
+            revoked: true,
+            ..State::default()
+        };
+        store.save_state(&revoked).unwrap();
+        assert!(store.state().revoked);
+        // A new enrollment; a report with the old token, still under way, writes its state afterwards.
+        let new = Token::new("osm1_new").unwrap();
+        store.save_enrollment(&enrollment(), &new).unwrap();
+        store.save_state(&revoked).unwrap();
+        assert_eq!(store.state(), State::default());
+        // A state of version 0.1.2 names no token and counts.
+        fs::write(
+            dir.path().join(STATE),
+            r#"{"last_hash":null,"last_report":7,"next_report_s":900,"revoked":false,"last_error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(store.state().last_report, Some(7));
+    }
+
+    #[test]
+    fn what_a_crash_left_goes_with_the_enrollment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.check_writable().unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        for name in [".token.4711.new", ".state.json.1.new", "notes.new"] {
+            fs::write(dir.path().join(name), "x").unwrap();
+        }
+        store.forget().unwrap();
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["notes.new"]);
     }
 
     #[cfg(unix)]

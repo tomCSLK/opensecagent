@@ -24,7 +24,7 @@ mod windialog;
 #[cfg(windows)]
 mod winsvc;
 
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -129,7 +129,10 @@ fn main() -> ExitCode {
         drop(runtime);
         return windialog::run(store, default_dir);
     }
-    match runtime.block_on(run(cli.command, Agent::new(store), default_dir)) {
+    let result = runtime.block_on(run(cli.command, Agent::new(store), default_dir));
+    // The service may have been stopped while it read the inventory; that does not hold up the end.
+    runtime.shutdown_background();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -164,10 +167,9 @@ async fn run(command: Command, agent: Agent, default_dir: bool) -> Result<(), Er
             let inventory = inventory::collect()?;
             let body = agent::report_body(&inventory, api::AgentInfo::this());
             let value: serde_json::Value = serde_json::from_slice(&body).expect("own JSON");
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&value).expect("own JSON")
-            );
+            let text = serde_json::to_string_pretty(&value).expect("own JSON");
+            // The reader may have seen enough (`| head`).
+            let _ = writeln!(std::io::stdout(), "{text}");
             Ok(())
         }
         Command::Uninstall => {

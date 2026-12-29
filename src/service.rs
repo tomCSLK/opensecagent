@@ -6,9 +6,12 @@
 use std::hash::{BuildHasher, Hasher};
 use std::time::Duration;
 
+use tokio::task::JoinHandle;
+
 use crate::agent::{self, Agent, Error};
 use crate::api::ApiError;
-use crate::{inventory, log};
+use crate::inventory::{self, Inventory, InventoryError};
+use crate::log;
 
 /// How often the files are looked at while the computer is not enrolled or was revoked (no network).
 const IDLE_S: u64 = 60;
@@ -16,6 +19,8 @@ const IDLE_S: u64 = 60;
 const START_DELAY_S: u64 = 60;
 /// Waits after failed rounds in a row: 5, 15, then 60 min.
 const BACKOFF_S: [u64; 3] = [300, 900, 3600];
+/// Reading the inventory takes seconds. After this long the round is given up (a file system that does not answer).
+const INVENTORY_MAX: Duration = Duration::from_secs(300);
 /// The interval if opensecmon has not named one yet (its value for opensecagent).
 const DEFAULT_INTERVAL_S: u64 = 900;
 /// Bounds for the intervals and waits opensecmon names.
@@ -37,25 +42,31 @@ enum Round {
     Failed,
 }
 
-/// Runs until `stop` finishes (the service manager asks the service to stop).
+/// Runs until `stop` finishes (the service manager asks the service to stop), also in the middle of a round. The
+/// thread that reads the inventory may still be at work then: end the runtime with `shutdown_background`.
 pub async fn run(agent: Agent, stop: impl Future<Output = ()>) -> Result<(), Error> {
     log::line(format_args!(
         "opensecagent {} started",
         crate::api::AGENT_VERSION
     ));
+    let mut reader = Reader::new(inventory::collect);
+    let mut idle = Idle::default();
     let mut failures = 0usize;
     let mut first = true;
     tokio::pin!(stop);
     loop {
         let round = if first {
             first = false;
-            match (agent.is_enrolled(), due_in(&agent)) {
-                (false, _) => Round::Idle,
-                (true, Some(s @ 1..)) => Round::NotDue(s),
-                (true, _) => Round::NotDue(START_DELAY_S),
+            match (idle.reason(&agent), due_in(&agent)) {
+                (true, _) => Round::Idle,
+                (false, Some(s @ 1..)) => Round::NotDue(s),
+                (false, _) => Round::NotDue(START_DELAY_S),
             }
         } else {
-            round(&agent).await
+            tokio::select! {
+                round = round(&agent, &mut reader, &mut idle) => round,
+                () = &mut stop => return stopped(),
+            }
         };
         failures = if matches!(round, Round::Failed) {
             failures + 1
@@ -65,9 +76,74 @@ pub async fn run(agent: Agent, stop: impl Future<Output = ()>) -> Result<(), Err
         let wait = wait_after(&round, failures, random());
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs(wait)) => {}
-            () = &mut stop => {
-                log::line(format_args!("opensecagent stopped"));
-                return Ok(());
+            () = &mut stop => return stopped(),
+        }
+    }
+}
+
+fn stopped() -> Result<(), Error> {
+    log::line(format_args!("opensecagent stopped"));
+    Ok(())
+}
+
+/// Why nothing is reported, written to the log once and not with every look at the files.
+#[derive(Default)]
+struct Idle {
+    logged: Option<String>,
+}
+
+impl Idle {
+    /// Whether there is nothing to do: not enrolled, revoked, or files that cannot be read.
+    fn reason(&mut self, agent: &Agent) -> bool {
+        let reason = match agent.ready() {
+            Err(Error::NotEnrolled) => None,
+            Err(e) => Some(e.to_string()),
+            Ok(()) if agent.state().revoked => Some(Error::Revoked.to_string()),
+            Ok(()) => {
+                self.logged = None;
+                return false;
+            }
+        };
+        if let Some(reason) = &reason
+            && self.logged.as_ref() != Some(reason)
+        {
+            log::line(format_args!("nothing is reported: {reason}"));
+        }
+        self.logged = reason;
+        true
+    }
+}
+
+/// Reads the inventory in a thread of its own, so that the service can stop meanwhile.
+struct Reader {
+    collect: fn() -> Result<Inventory, InventoryError>,
+    limit: Duration,
+    /// A reading given up that has not come back. No other one is started beside it.
+    late: Option<JoinHandle<Result<Inventory, InventoryError>>>,
+}
+
+impl Reader {
+    fn new(collect: fn() -> Result<Inventory, InventoryError>) -> Self {
+        Self {
+            collect,
+            limit: INVENTORY_MAX,
+            late: None,
+        }
+    }
+
+    async fn read(&mut self) -> Result<Inventory, InventoryError> {
+        let err = |e: String| Err(InventoryError::Read("the inventory", e));
+        // What a late reading found is old by now.
+        if self.late.take_if(|t| t.is_finished()).is_none() && self.late.is_some() {
+            return err("an earlier reading still hangs".into());
+        }
+        let mut task = tokio::task::spawn_blocking(self.collect);
+        match tokio::time::timeout(self.limit, &mut task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => err(e.to_string()),
+            Err(_) => {
+                self.late = Some(task);
+                err(format!("no end after {} s", self.limit.as_secs()))
             }
         }
     }
@@ -81,17 +157,22 @@ fn due_in(agent: &Agent) -> Option<u64> {
     }
     let last = state.last_report?;
     let interval = bounded(state.next_report_s.unwrap_or(DEFAULT_INTERVAL_S));
-    Some((last + interval).saturating_sub(agent::now()).min(interval))
+    let now = agent::now();
+    // A last report in the future: the clock was set back. Report now, which also writes the right time.
+    if last > now {
+        return Some(0);
+    }
+    Some(last.saturating_add(interval).saturating_sub(now))
 }
 
-async fn round(agent: &Agent) -> Round {
-    if !agent.is_enrolled() {
+async fn round(agent: &Agent, reader: &mut Reader, idle: &mut Idle) -> Round {
+    if idle.reason(agent) {
         return Round::Idle;
     }
     if let Some(s @ 1..) = due_in(agent) {
         return Round::NotDue(s);
     }
-    let inventory = match inventory::collect() {
+    let inventory = match reader.read().await {
         Ok(i) => i,
         Err(e) => {
             let e = Error::Inventory(e);
@@ -120,9 +201,8 @@ async fn round(agent: &Agent) -> Round {
             }
             Round::Reported(r.next_report_s)
         }
-        Err(Error::NotEnrolled) => Round::Idle,
-        Err(e @ Error::Revoked) => {
-            log::line(format_args!("{e}"));
+        Err(Error::NotEnrolled | Error::Revoked) => {
+            idle.reason(agent);
             Round::Idle
         }
         Err(Error::Wait(s)) => {
@@ -193,7 +273,7 @@ pub async fn stop_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{State, Store};
+    use crate::store::{Enrollment, State, Store, Token};
 
     #[test]
     fn waits_follow_the_round() {
@@ -239,12 +319,74 @@ mod tests {
         state.last_report = Some(now - 5000);
         store.save_state(&state).unwrap();
         assert_eq!(due_in(&agent), Some(0));
-        // A clock set back does not stop the reports for longer than one interval.
-        state.last_report = Some(now + 1_000_000);
-        store.save_state(&state).unwrap();
-        assert_eq!(due_in(&agent), Some(900));
+        // A clock set back does not stop the reports: the time of the last one lies in the future, whenever the
+        // service looks. The next report is due at once.
+        for last in [now + 1_000_000, u64::MAX] {
+            state.last_report = Some(last);
+            store.save_state(&state).unwrap();
+            assert_eq!(due_in(&agent), Some(0));
+        }
         state.revoked = true;
         store.save_state(&state).unwrap();
         assert_eq!(due_in(&agent), None);
+    }
+
+    #[test]
+    fn the_reason_for_silence_is_logged_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let agent = Agent::new(store.clone());
+        let mut idle = Idle::default();
+        assert!(idle.reason(&agent));
+        assert_eq!(idle.logged, None, "not enrolled is no news");
+        let enrollment = Enrollment {
+            address: "opensecmon.example".into(),
+            fingerprint: None,
+            device: "laptop".into(),
+            enrolled_at: 1,
+        };
+        store
+            .save_enrollment(&enrollment, &Token::new("osm1_x").unwrap())
+            .unwrap();
+        assert!(!idle.reason(&agent));
+        let revoked = State {
+            revoked: true,
+            ..State::default()
+        };
+        store.save_state(&revoked).unwrap();
+        assert!(idle.reason(&agent), "before the inventory is read");
+        assert!(idle.logged.as_ref().unwrap().contains("enroll it again"));
+        std::fs::write(dir.path().join("enrollment.json"), "{").unwrap();
+        assert!(idle.reason(&agent));
+        assert!(idle.logged.unwrap().contains("enrollment.json"));
+    }
+
+    fn empty() -> Result<Inventory, InventoryError> {
+        Ok(Inventory {
+            hostname: String::new(),
+            os: inventory::Os::default(),
+            dpkg: None,
+            items: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_reading_that_hangs_is_given_up_and_not_started_twice() {
+        let mut reader = Reader::new(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            empty()
+        });
+        reader.limit = Duration::from_millis(50);
+        assert!(reader.read().await.is_err());
+        let e = reader.read().await.unwrap_err();
+        assert!(e.to_string().contains("still hangs"), "{e}");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        reader.collect = empty;
+        reader.limit = Duration::from_secs(5);
+        reader.read().await.unwrap();
+        reader.collect = || panic!("on purpose");
+        assert!(reader.read().await.is_err());
+        reader.collect = empty;
+        reader.read().await.unwrap();
     }
 }

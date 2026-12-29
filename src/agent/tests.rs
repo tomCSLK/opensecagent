@@ -698,6 +698,59 @@ async fn an_error_before_sending_shows_until_the_next_report() {
 }
 
 #[tokio::test]
+async fn a_folder_that_cannot_be_written_costs_no_code() {
+    let fake = Fake::self_signed().await;
+    let (agent, dir) = fake.agent();
+    // a file where the folder should be (root can write anywhere else)
+    std::fs::write(dir.path().join("agent"), "").unwrap();
+    let e = the_error(agent.enroll(&fake.pinned_code(), "laptop").await);
+    assert!(matches!(e, Error::Files(..)), "{e:?}");
+    assert!(fake.seen().is_empty(), "the code was not sent");
+    std::fs::remove_file(dir.path().join("agent")).unwrap();
+    agent.enroll(&fake.pinned_code(), "laptop").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_old_token_does_not_stop_the_new_one() {
+    let fake = Fake::self_signed().await;
+    let (agent, _dir) = fake.agent();
+    agent.enroll(&fake.pinned_code(), "laptop").await.unwrap();
+    // A report of the service is under way with the first token while the user enrolls the computer again.
+    let (_, old) = agent.enrolled().unwrap();
+    let mut under_way = agent.state_of(&old);
+    let new = Token::new("osm1_new").unwrap();
+    let (enrollment, _) = agent.enrolled().unwrap();
+    agent.store().save_enrollment(&enrollment, &new).unwrap();
+    fake.state().token = Some(new.expose().to_owned());
+    agent.report(&inventory(), false).await.unwrap();
+    let state = agent.store().state();
+    agent.note_failure(&mut under_way, &Error::Revoked);
+    assert_eq!(
+        agent.store().state(),
+        state,
+        "the state of the new token stays"
+    );
+}
+
+#[tokio::test]
+async fn status_lifts_a_block_opensecmon_lifted() {
+    let fake = Fake::self_signed().await;
+    let (agent, _dir) = fake.agent();
+    agent.enroll(&fake.pinned_code(), "laptop").await.unwrap();
+    fake.state().revoked = true;
+    assert!(matches!(
+        the_error(agent.report(&inventory(), false).await),
+        Error::Revoked
+    ));
+    // e.g. a backup of opensecmon was restored
+    fake.state().revoked = false;
+    let status = agent.status().await.unwrap();
+    assert!(!status.state.revoked);
+    assert_eq!(status.state.last_error, None);
+    agent.report(&inventory(), false).await.unwrap();
+}
+
+#[tokio::test]
 async fn without_a_trust_store_the_pinned_certificate_is_enough() {
     let fake = Fake::self_signed().await;
     let dir = tempfile::tempdir().unwrap();

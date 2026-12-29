@@ -164,9 +164,9 @@ impl Agent {
         Self { store, connect }
     }
 
-    /// Whether the files of an enrollment are there (it may have been revoked since).
-    pub fn is_enrolled(&self) -> bool {
-        self.enrolled().is_ok()
+    /// Whether the files of an enrollment are there and can be read (it may have been revoked since).
+    pub fn ready(&self) -> Result<(), Error> {
+        self.enrolled().map(|_| ())
     }
 
     /// The local state of the reports.
@@ -184,6 +184,7 @@ impl Agent {
     pub async fn enroll(&self, code_text: &str, hostname: &str) -> Result<Enrolled, Error> {
         let code = code::decode(code_text)?;
         let client = (self.connect)(&code.address, code.fingerprint)?;
+        self.store.check_writable().map_err(|e| self.files(e))?;
         let request = api::EnrollRequest {
             schema: api::SCHEMA,
             code: &code.code,
@@ -216,6 +217,7 @@ impl Agent {
             .save_enrollment(&enrollment, &token)
             .map_err(|e| self.files(e))?;
         self.keep_state(&State {
+            token_id: Some(token.id()),
             next_report_s: Some(response.report_interval_s),
             ..State::default()
         });
@@ -229,7 +231,7 @@ impl Agent {
     /// otherwise the full list, gzip-compressed.
     pub async fn report(&self, inventory: &Inventory, full: bool) -> Result<Reported, Error> {
         let (enrollment, token) = self.enrolled()?;
-        let mut state = self.store.state();
+        let mut state = self.state_of(&token);
         if state.revoked {
             return Err(Error::Revoked);
         }
@@ -297,7 +299,7 @@ impl Agent {
     /// The local enrollment and what opensecmon says about this computer.
     pub async fn status(&self) -> Result<Status, Error> {
         let (enrollment, token) = self.enrolled()?;
-        let mut state = self.store.state();
+        let mut state = self.state_of(&token);
         let remote = async {
             let client = (self.connect)(&enrollment.address, enrollment.pin())?;
             api::call::<StatusResponse>(&client, Method::GET, api::STATUS, Some(&token), None)
@@ -305,8 +307,15 @@ impl Agent {
                 .map_err(Error::from)
         }
         .await;
-        if let Err(e) = &remote {
-            self.note_failure(&mut state, e);
+        match &remote {
+            Err(e) => self.note_failure(&mut state, e),
+            // opensecmon knows the token again (e.g. after a backup was restored): the service may go on.
+            Ok(_) if state.revoked => {
+                state.revoked = false;
+                state.last_error = None;
+                self.keep_state(&state);
+            }
+            Ok(_) => {}
         }
         Ok(Status {
             enrollment,
@@ -329,11 +338,19 @@ impl Agent {
         }
     }
 
+    /// The state, marked as that of this token.
+    fn state_of(&self, token: &Token) -> State {
+        State {
+            token_id: Some(token.id()),
+            ..self.store.state()
+        }
+    }
+
     /// Keeps an error that happened before anything was sent (the inventory could not be read) as the last error,
     /// so `status` shows it; the next accepted report clears it. Nothing is written for a computer not enrolled.
     pub fn note_error(&self, e: &Error) {
-        if self.is_enrolled() {
-            self.note_failure(&mut self.store.state(), e);
+        if let Ok((_, token)) = self.enrolled() {
+            self.note_failure(&mut self.state_of(&token), e);
         }
     }
 
@@ -347,6 +364,12 @@ impl Agent {
 
     /// The state is a convenience: if it cannot be written, the next report is simply a full one.
     fn keep_state(&self, state: &State) {
+        // The computer was enrolled again meanwhile: what the old token came to is of no interest.
+        if let Ok(Some(token)) = self.store.token()
+            && state.token_id.as_ref().is_some_and(|id| *id != token.id())
+        {
+            return;
+        }
         if let Err(e) = self.store.save_state(state) {
             crate::log::note(format_args!("warning: {}", self.files(e)));
         }

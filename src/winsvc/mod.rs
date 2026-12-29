@@ -62,8 +62,9 @@ pub fn run(store: Store) -> ExitCode {
             if e.raw_os_error() == Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) =>
         {
             let result = runtime().and_then(|rt| {
-                rt.block_on(service::run(Agent::new(store), service::stop_signal()))
-                    .map_err(|e| e.to_string())
+                let result = rt.block_on(service::run(Agent::new(store), service::stop_signal()));
+                rt.shutdown_background();
+                result.map_err(|e| e.to_string())
             });
             match result {
                 Ok(()) => ExitCode::SUCCESS,
@@ -128,10 +129,12 @@ fn serve(store: Store) -> windows_service::Result<()> {
             ServiceExitCode::NO_ERROR,
         ))?;
         let result = runtime().and_then(|rt| {
-            rt.block_on(service::run(Agent::new(store), async move {
+            let result = rt.block_on(service::run(Agent::new(store), async move {
                 stop.notified().await;
-            }))
-            .map_err(|e| e.to_string())
+            }));
+            // Does not wait for the thread that may still read the inventory.
+            rt.shutdown_background();
+            result.map_err(|e| e.to_string())
         });
         match result {
             Ok(()) => ServiceExitCode::NO_ERROR,
