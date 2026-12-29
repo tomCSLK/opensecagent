@@ -18,5 +18,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/opensecagent</annotate>
+    <!-- Only "enroll": the text above must not show for another command of the agent. -->
+    <annotate key="org.freedesktop.policykit.exec.argv1">enroll</annotate>
   </action>
 </policyconfig>
