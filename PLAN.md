@@ -366,8 +366,7 @@ clippy geprüft; nach dem Push liefen clippy und alle Tests in der CI auch unter
 **Linux-Paket 0.1.3-1** (2026-12-29, auf Auftrag, aus `945913f`, `dev/deb.sh`, SHA-256 `c8804740…`, in `dist/0.1.3/`, kein
 Release): in Containern mit systemd (Debian 13 und Ubuntu 24.04) gegen eine Wegwerf-Instanz geprüft: 0.1.2 angemeldet, Update auf
 0.1.3 startet den Dienst neu, Anmeldedateien unverändert, Rechte `700`/`600`, Verbindung in Ordnung, Anhalten in 0,1 s, Entfernen
-lässt die Anmeldung liegen, `purge` löscht sie, Neuinstallation startet den Dienst. Offen: Signatur durch den Nutzer und der
-Installer (baut und signiert der Nutzer am Windows-Rechner, Schritt für Schritt in `docs/windows.md` Abschnitt 0).
+lässt die Anmeldung liegen, `purge` löscht sie, Neuinstallation startet den Dienst. Installer: siehe unten.
 
 **Windows-Installer 0.1.3** (2026-12-29, auf Auftrag, aus `f2de050`, `dev/build-installer.ps1`, SHA-256 `cf9fc299…`, kein Release):
 gebaut und mit Authenticode signiert, Programme und Setup mit `signtool verify` geprüft, 78 Tests unter Windows bestanden. Smart App
@@ -375,7 +374,8 @@ Control blockierte dabei mehrfach Build-Skripte, Makro-DLLs und das Testprogramm
 Vom Nutzer als Update über 0.1.2 installiert (2026-12-29), Log und Status ausgewertet: Anmeldung erhalten, Verbindung in Ordnung,
 keine Hinweise oder unvollständigen Listen, Store-Apps gleich wie `Get-AppxPackage -AllUsers`. 3b: Meldung bei abgemeldetem Benutzer
 angekommen, die nächste nach der Anmeldung hatte denselben Hash, die Programme des Benutzers blieben also vollständig.
-Offen: Dienst 0.1.3 von Hand stoppen und starten (Schritt 4), dann die eigene Signatur durch den Nutzer (Schritt 6).
+Dienst von Hand gestoppt und gestartet: in Ordnung (Nutzer). Beide Pakete vom Nutzer mit dem Herausgeber-Schlüssel signiert, Signaturen
+geprüft (2026-12-29), in `dist/0.1.3/`. Der Windows-Termin ist damit abgeschlossen; offen das Release (nur auf Ansage).
 
 ## Phase 3: Windows (Plan, Umsetzung nach „go“)
 
@@ -521,7 +521,7 @@ Vorschlag in Schritten, je mit Tests, Commit und Bericht:
     Installer, Anmeldedialog, stille Installation, Log, Deinstallation, Dienst als LocalSystem, Lesen der Hives),
     Wechsel vom Skript mit „Make a new code“; CHANGELOG mit 3b. Danach (2026-11-20, „go“) `docs/windows.md` (heutiger Stand) und `SECURITY.md`
     (Umfang mit Windows, Dienst als LocalSystem, Hive-Leser mit `NTUSER.DAT` als nicht vertrauenswürdiger Eingabe).
-    Version 0.1.3 für Linux und Windows (2026-12-29, siehe „Gesamtprüfung und Korrekturen“); Installer dazu offen.
+    Version 0.1.3 für Linux und Windows (2026-12-29, siehe „Gesamtprüfung und Korrekturen“), Installer gebaut, getestet und signiert.
 
 Offen (vor oder bei den Schritten zu klären):
 1. Store-Apps: über die Windows-API (`PackageManager`, Crate `windows`) oder über `Get-AppxPackage` als Hilfsprozess?

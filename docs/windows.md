@@ -9,8 +9,8 @@ Windows (CI-Job `windows-2025`, clippy und `cargo test` grün). Das Inventar lie
 Rechners und aller Benutzer, auch nicht angemeldeter (3a, 3b), PEP-514-Pythons und Store-Apps; das Programm läuft als
 Windows-Dienst (3c) und entfernt bei der Anmeldung das alte PowerShell-Skript (3d). Der signierte Installer (3e)
 richtet den Dienst ein, öffnet den Anmeldedialog und legt „Bei opensecmon anmelden“ ins Startmenü; er ist auf dem
-eigenen Windows-Rechner installiert und angemeldet (2026-11-10, Version 0.1.2). Offen: der Installer 0.1.3 und damit
-am eigenen Rechner die Probe von 3b und der Korrekturen aus der Gesamtprüfung, alles in einem Termin: **Abschnitt 0**.
+eigenen Windows-Rechner installiert und angemeldet (2026-11-10), seit 2026-12-29 mit Version 0.1.3
+(gebaut, getestet und signiert nach **Abschnitt 0**, der auch für die nächste Version als Vorlage dient; Ergebnis in `PLAN.md`).
 Vorlage für das Inventar war das PowerShell-Skript aus opensecmon (`contrib/opensecmon-agent.ps1`).
 
 ## 0. Ein Termin: Installer 0.1.3 bauen, testen, signieren
