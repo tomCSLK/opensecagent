@@ -375,7 +375,11 @@ Vom Nutzer als Update über 0.1.2 installiert (2026-12-29), Log und Status ausge
 keine Hinweise oder unvollständigen Listen, Store-Apps gleich wie `Get-AppxPackage -AllUsers`. 3b: Meldung bei abgemeldetem Benutzer
 angekommen, die nächste nach der Anmeldung hatte denselben Hash, die Programme des Benutzers blieben also vollständig.
 Dienst von Hand gestoppt und gestartet: in Ordnung (Nutzer). Beide Pakete vom Nutzer mit dem Herausgeber-Schlüssel signiert, Signaturen
-geprüft (2026-12-29), in `dist/0.1.3/`. Der Windows-Termin ist damit abgeschlossen; offen das Release (nur auf Ansage).
+geprüft (2026-12-29), in `dist/0.1.3/`. Der Windows-Termin ist damit abgeschlossen.
+
+**Erstes Release v0.1.3** (2026-12-29, auf Ansage des Nutzers): Tag auf `6e84dd6`, beide Pakete mit `.sig` und `SHA256SUMS`, nach dem
+Hochladen heruntergeladen und geprüft. opensecmon nimmt die Pakete über `dist/agent/release.txt` (Tag und Prüfsummen). Das README in den
+Paketen nennt noch „no release yet“, ab der nächsten Version stimmt es.
 
 ## Phase 3: Windows (Plan, Umsetzung nach „go“)
 
